@@ -26,6 +26,10 @@ pub struct Spec {
     md5: Option<&'static str>,
     /// Exact MD5 lookup condition and the expected parameter type.
     md5_lookup: Option<(&'static str, Md5Param)>,
+    /// MD5 as a 16-byte blob, to match `archive_map.db`.
+    md5_blob: Option<&'static str>,
+    /// Records that can always be fetched over HTTPS (Gutenberg, arXiv).
+    direct: Option<&'static str>,
     source: &'static str,
     extra: &'static str,
     pub build_hint: &'static str,
@@ -51,6 +55,8 @@ pub const SPECS: &[Spec] = &[
         format: Some("b.format"),
         md5: Some("lower(hex(b.md5))"),
         md5_lookup: Some(("b.md5 = ?", Md5Param::Blob)),
+        md5_blob: Some("b.md5"),
+        direct: Some("b.source_id < 0"),
         source: "b.source_id",
         extra: "null",
         build_hint: ".venv/bin/python fetch.py && .venv/bin/python build.py",
@@ -66,6 +72,8 @@ pub const SPECS: &[Spec] = &[
         format: Some("b.extension"),
         md5: Some("lower(hex(b.md5))"),
         md5_lookup: Some(("b.md5 = ?", Md5Param::Blob)),
+        md5_blob: Some("b.md5"),
+        direct: None,
         source: "'libgenrs:'||b.family||':'||b.id",
         extra: "b.family",
         build_hint: "python3 aa_sync.py bootstrap && python3 aa_sync.py tables && python3 libgen.py build",
@@ -81,6 +89,8 @@ pub const SPECS: &[Spec] = &[
         format: Some("b.format"),
         md5: Some("b.md5_reported"),
         md5_lookup: Some(("b.md5_reported = ?", Md5Param::Text)),
+        md5_blob: Some("unhex(b.md5_reported)"),
+        direct: None,
         source: "'zlib3:'||b.zlibrary_id",
         extra: "b.isbns",
         build_hint: ".venv/bin/python zlib3.py build",
@@ -96,6 +106,8 @@ pub const SPECS: &[Spec] = &[
         format: None,
         md5: None,
         md5_lookup: None,
+        md5_blob: None,
+        direct: Some("1"),
         source: "b.id",
         extra: "null",
         build_hint: ".venv/bin/python arxiv_index.py build",
@@ -195,7 +207,8 @@ pub struct Query {
     pub year_min: Option<i32>,
     pub year_max: Option<i32>,
     pub include_unknown_year: bool,
-    pub md5_only: bool,
+    /// Only records the app can fetch: direct HTTPS or a mapped torrent.
+    pub downloadable_only: bool,
     pub sort: Sort,
 }
 
@@ -214,7 +227,7 @@ impl Default for Query {
             year_min: None,
             year_max: None,
             include_unknown_year: true,
-            md5_only: false,
+            downloadable_only: false,
             sort: Sort::Relevance,
         }
     }
@@ -273,6 +286,11 @@ pub struct Hit {
     pub md5: Option<String>,
     pub source_id: String,
     pub extra: Option<String>,
+    #[serde(default)]
+    pub downloadable: bool,
+    /// Name of the torrent holding the file, when known.
+    #[serde(default)]
+    pub torrent: Option<String>,
 }
 
 impl Hit {
@@ -312,7 +330,7 @@ impl Hit {
     }
 
     pub fn year_value(&self) -> i32 {
-        self.year.trim().get(..4).and_then(|y| y.parse().ok()).unwrap_or(0)
+        self.year.trim().parse().ok().filter(|y| (1..=2100).contains(y)).unwrap_or(0)
     }
 }
 
@@ -348,6 +366,69 @@ impl Canceller {
 
     fn track(&self, db: &Connection) {
         *self.0.lock().unwrap() = Some(db.get_interrupt_handle());
+    }
+}
+
+/// Files that link catalog records to the torrent holding them.
+pub const MAPPINGS: &[(&str, &str, &str)] = &[
+    ("releases.db", "Z-Library 2022 → torrents", "python3 aa_sync.py bootstrap && .venv/bin/python map_torrents.py aa-index/torrents.json"),
+    ("zlib3_files.db", "Z-Library 3 → torrents", "python3 zlib3.py map aa-index/native/*/mariadb/*zlib3_files*.dat.gz aa-index/torrents.json"),
+    ("aa-index/torrents.json", "Inventaire des torrents (LibGen)", "python3 aa_sync.py bootstrap"),
+    ("archive_map.db", "Index des manifestes (toutes sources)", "python3 mirror_manifests.py"),
+];
+
+/// How to tell, in SQL, whether a record can be downloaded and from which
+/// torrent, given the mapping files present next to the catalog.
+struct Availability {
+    attach: Vec<(PathBuf, &'static str)>,
+    downloadable: String,
+    torrent: String,
+}
+
+fn availability(root: &Path, spec: &Spec) -> Availability {
+    let mut attach = Vec::new();
+    let mut conds: Vec<String> = spec.direct.iter().map(|d| d.to_string()).collect();
+    let mut names: Vec<String> = Vec::new();
+    let present = |file: &str| root.join(file).is_file();
+    match spec.key {
+        BOOKS if present("releases.db") => {
+            attach.push((root.join("releases.db"), "rel"));
+            conds.push("exists (select 1 from rel.links l where l.source_id = b.source_id)".into());
+            names.push(
+                "(select r.name from rel.links l join rel.releases r on r.id = l.release where l.source_id = b.source_id)"
+                    .into(),
+            );
+        }
+        "zlib3" if present("zlib3_files.db") => {
+            attach.push((root.join("zlib3_files.db"), "zf"));
+            let link = "l.zlibrary_id = b.zlibrary_id and l.md5 = b.md5_reported";
+            conds.push(format!("exists (select 1 from zf.links l where {link})"));
+            names.push(format!(
+                "(select r.name from zf.links l join zf.releases r on r.stamp = l.stamp where {link})"
+            ));
+        }
+        // LibGen releases are derived from the record ID and the inventory;
+        // the CLI checks the file against the manifest when downloading.
+        "libgen" if present("aa-index/torrents.json") => conds.push("b.md5 is not null".into()),
+        _ => {}
+    }
+    if let Some(md5) = spec.md5_blob {
+        if present("archive_map.db") {
+            attach.push((root.join("archive_map.db"), "am"));
+            conds.push(format!("exists (select 1 from am.files f where f.md5 = {md5})"));
+            names.push(format!(
+                "(select r.name from am.files f join am.releases r on r.id = f.release where f.md5 = {md5} limit 1)"
+            ));
+        }
+    }
+    Availability {
+        attach,
+        downloadable: if conds.is_empty() { "0".into() } else { format!("({})", conds.join(" or ")) },
+        torrent: match names.len() {
+            0 => "null".into(),
+            1 => names.remove(0),
+            _ => format!("coalesce({})", names.join(", ")),
+        },
     }
 }
 
@@ -428,10 +509,11 @@ struct Plan {
     order: String,
 }
 
-fn plan(spec: &Spec, q: &Query, raw_langs: &[String]) -> Result<Option<Plan>, String> {
+fn plan(spec: &Spec, q: &Query, raw_langs: &[String], avail: &Availability) -> Result<Option<Plan>, String> {
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
-    let year = "coalesce(cast(b.year as integer), 0)";
+    // Out-of-range years (typos such as "20210") count as unknown.
+    let year = "(case when cast(b.year as integer) between 1 and 2100 then cast(b.year as integer) else 0 end)";
 
     let md5_query = is_md5(&q.text);
     let expr = if md5_query {
@@ -488,9 +570,11 @@ fn plan(spec: &Spec, q: &Query, raw_langs: &[String]) -> Result<Option<Plan>, St
             conds.push(format!("lower(trim(coalesce({col},''))) in ({})", vec!["?"; q.formats.len()].join(",")));
             params.extend(q.formats.iter().map(|f| Value::Text(f.to_lowercase())));
         }
-        if q.md5_only {
-            let Some(col) = spec.md5 else { return Ok(None) };
-            conds.push(format!("{col} is not null and {col} <> ''"));
+        if q.downloadable_only {
+            if avail.downloadable == "0" {
+                return Ok(None);
+            }
+            conds.push(avail.downloadable.clone());
         }
         if q.year_min.is_some() || q.year_max.is_some() {
             let lo = q.year_min.unwrap_or(i32::MIN);
@@ -548,18 +632,28 @@ fn run_one(
     let raw_langs: Vec<String> = facets
         .map(|f| f.raw_langs(&q.langs))
         .unwrap_or_else(|| q.langs.iter().cloned().collect());
-    let Some(plan) = plan(spec, q, &raw_langs)? else { return Ok(None) };
+    let avail = availability(root, spec);
+    let Some(plan) = plan(spec, q, &raw_langs, &avail)? else { return Ok(None) };
     let mut db = open(&root.join(spec.file))?;
+    for (path, alias) in &avail.attach {
+        db.execute(
+            &format!("attach database ? as {alias}"),
+            [format!("file:{}?mode=ro&immutable=1", path.display())],
+        )
+        .map_err(map_err)?;
+    }
     canceller.track(&db);
     with_deadline(&mut db, SEARCH_BUDGET);
 
     let sql = format!(
-        "select b.title, b.author, b.year, {lang}, {format}, {md5}, cast({source} as text), {extra} {fw} order by {order} limit ? offset ?",
+        "select b.title, b.author, b.year, {lang}, {format}, {md5}, cast({source} as text), {extra}, {downloadable}, {torrent} {fw} order by {order} limit ? offset ?",
         lang = spec.lang.unwrap_or("''"),
         format = spec.format.unwrap_or("''"),
         md5 = spec.md5.unwrap_or("null"),
         source = spec.source,
         extra = spec.extra,
+        downloadable = avail.downloadable,
+        torrent = avail.torrent,
         fw = plan.from_where,
         order = plan.order,
     );
@@ -587,6 +681,8 @@ fn run_one(
                 md5: Some(text(row, 5)?).filter(|m| !m.is_empty()),
                 source_id: text(row, 6)?,
                 extra: Some(text(row, 7)?).filter(|m| !m.is_empty()),
+                downloadable: row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+                torrent: Some(text(row, 9)?).filter(|m| !m.is_empty()),
             })
         })
         .map_err(map_err)?
@@ -827,8 +923,8 @@ mod tests {
         assert_eq!(run(&root, &q), ["La Main gauche de la nuit", "The Left Hand of Darkness", "The Dispossessed"]);
 
         let mut q = base.clone();
-        q.md5_only = true;
         q.exclude = "darkness".into();
+        q.formats.insert("pdf".into());
         assert_eq!(run(&root, &q), ["La Main gauche de la nuit"]);
 
         let mut q = base.clone();
@@ -856,6 +952,36 @@ mod tests {
 
         let q = Query { text: "1DA874B3519B4FE8663776188691FF20".into(), ..Default::default() };
         assert_eq!(run(&root, &q), ["The Left Hand of Darkness"]);
+    }
+
+    #[test]
+    fn downloadable_filter() {
+        let (_dir, root) = fixture();
+        let guin = Query { author: "guin".into(), downloadable_only: true, ..Default::default() };
+        let gutenberg = Query { text: "miserables".into(), downloadable_only: true, ..Default::default() };
+        // Without a mapping, only Gutenberg records can be fetched.
+        assert!(run(&root, &guin).is_empty());
+        assert_eq!(run(&root, &gutenberg), ["Les Misérables"]);
+
+        let db = Connection::open(root.join("releases.db")).unwrap();
+        db.execute_batch(
+            "create table releases(id integer primary key,name text unique,btih text);
+             create table links(source_id integer primary key,release integer);
+             insert into releases values(1,'pilimi-zlib-0-119999.torrent','d929fc6b92bd4e6e14257c2c97e1e2893d449df8');
+             insert into links values(1248518,1);",
+        )
+        .unwrap();
+        drop(db);
+        let out = search(&root, &guin, &BTreeMap::new(), 50, 0, &Canceller::default()).unwrap();
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].title, "The Left Hand of Darkness");
+        assert_eq!(out.hits[0].torrent.as_deref(), Some("pilimi-zlib-0-119999.torrent"));
+
+        // Without the filter, every record still says whether it is mapped.
+        let all = Query { author: "guin".into(), sort: Sort::TitleAsc, ..Default::default() };
+        let out = search(&root, &all, &BTreeMap::new(), 50, 0, &Canceller::default()).unwrap();
+        let flags: Vec<bool> = out.hits.iter().map(|h| h.downloadable).collect();
+        assert_eq!(flags, [false, false, true]); // La Main…, The Dispossessed, The Left Hand…
     }
 
     #[test]
@@ -935,6 +1061,13 @@ mod real {
             }),
             ("préfixe ecolo*, exclure guide", Query { text: "ecolo".into(), prefix: true, exclude: "guide".into(), ..Default::default() }),
             ("md5", Query { text: "1da874b3519b4fe8663776188691ff20".into(), ..Default::default() }),
+            ("ubik, téléchargeables", Query { title: "ubik".into(), downloadable_only: true, ..Default::default() }),
+            ("filtres seuls : français + téléchargeables", {
+                let mut q = Query { downloadable_only: true, ..Default::default() };
+                q.langs.insert("french".into());
+                q
+            }),
+            ("love, téléchargeables, tri année", Query { text: "love".into(), downloadable_only: true, sort: Sort::YearDesc, ..Default::default() }),
             ("mot très courant 'the', pertinence", Query { text: "the".into(), ..Default::default() }),
         ];
         for (name, q) in cases {

@@ -45,7 +45,10 @@ command line, so its verification logic is reused rather than rewritten.
 - Formats with record counts, plus one-click groups (e-books, PDF/DjVu,
   text/office, comics).
 - Publication year range, with or without records that have no year.
-- "Identified files only" (records with an MD5).
+- "Downloadable only": records the app can actually fetch, either over HTTPS
+  (Gutenberg, arXiv) or through a torrent that is known to hold the file. A
+  green arrow marks these records in the result list, and the record panel
+  names the torrent.
 - Sorting by relevance (bm25), catalog order, title, author or year.
 - Paging, exact or capped result counts, and a history of recent searches.
 - Changing a filter reruns the current search. Enter runs a new one.
@@ -157,7 +160,8 @@ author's machine. The others come from
 | Z-Library 3 (`zlib3.db`) | yes | Hugging Face dataset | not documented | HTTPS, BitTorrent for the file mapping |
 | arXiv (`arxiv.db`) | yes | Hugging Face dataset | not documented | HTTPS |
 | SciMag (`scimag`) | used by the CLI | 5.18 GB input | 2.05 GB index | HTTPS |
-| Torrent mappings (`releases.db`, manifests) | needed for BitTorrent downloads | small to 21.6 GB | same | Wayback Machine |
+| Torrent mapping (`releases.db`) | needed for BitTorrent downloads and the "downloadable" filter | 21 MB *(measured)* | 66 MB *(measured)* | HTTPS (Wayback Machine) |
+| Manifest index (`archive_map.db`) | widens the "downloadable" filter | up to 21.6 GB | same | Wayback Machine |
 | Native shards (`native_aa`) | not yet | ~260 GB compressed | more than that | BitTorrent |
 
 ### Starter catalog (recommended first step)
@@ -188,14 +192,22 @@ python3 libgen.py build        # 7.67 M LibGen fiction and non-fiction rows
 python3 aa_dois.py build       # 88.3 M Sci-Hub DOI entries
 ```
 
-### Torrent mappings (needed for BitTorrent downloads)
+### Torrent mapping (needed for BitTorrent downloads)
 
-The app's BitTorrent button needs to know which torrent holds a file. After
-`aa_sync.py bootstrap`:
+Without this step, no Z-Library record is marked as downloadable and the
+BitTorrent button stays hidden: Swarmholler cannot tell which torrent holds a
+file ("No unique release mapped"). It only takes a few seconds:
 
 ```sh
-.venv/bin/python map_torrents.py aa-index/torrents.json   # writes releases.db
+python3 aa_sync.py bootstrap                               # 2 pinned files over HTTPS, SHA-256 checked
+.venv/bin/python map_torrents.py aa-index/torrents.json   # writes releases.db, reads data/*.parquet
 ```
+
+`bootstrap` downloads the December torrent inventory and one metadata
+`.torrent` from the Wayback Machine. It does not join any swarm. On the
+author's machine both commands took 35 seconds and linked 5,998,794 records
+to 126 torrents (*measured*). The **Index locaux** tab shows which mapping
+files are present.
 
 To mirror every torrent manifest for offline lookups (about 21.6 GB, can take
 a day or more, resumable):
@@ -314,7 +326,8 @@ cache after you rebuild an index.
 | "Aucun index local" in the header | Build at least the starter catalog, then restart the app or apply the folder again in **Paramètres** |
 | "Ce dossier ne contient pas le programme swarmholler" | The folder must contain the `swarmholler` script and `federation.py` |
 | BitTorrent button greyed out | Install aria2: `sudo apt install aria2` |
-| BitTorrent download fails with "No unique release mapped" | Build `releases.db` (see [Torrent mappings](#torrent-mappings-needed-for-bittorrent-downloads)) or mirror the manifests |
+| BitTorrent download fails with "No unique release mapped", or "Téléchargeables uniquement" only keeps Gutenberg | Build `releases.db` (see [Torrent mapping](#torrent-mapping-needed-for-bittorrent-downloads)) |
+| BitTorrent download starts but never finishes | No peer is seeding that torrent right now. A catalog entry can outlive every seed |
 | "Recherche trop longue" | The query matched too much to sort within 8 seconds. Add words or filters |
 | Scry tab says the key is missing | Set `SCRY_API_KEY` or create `~/.scry-key`, then restart |
 | `python3 -m venv` fails | See [Install Swarmholler](#1-install-swarmholler) (uv fallback) |
@@ -351,7 +364,7 @@ SWARMHOLLER_GUI_SCRIPT='reset=1;author=le guin;lang=french;format=epub;sort_year
 ```
 
 Script keys: `reset`, `text`, `title`, `author`, `lang`, `format`, `year_min`,
-`sort_year`, `gutenberg_only`, `doi`, `torrent`, and
+`sort_year`, `downloadable`, `gutenberg_only`, `doi`, `torrent`, and
 `tab=doi|scry|downloads|indexes|settings`. The output is a PPM image.
 
 ## Limitations

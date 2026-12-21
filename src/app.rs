@@ -448,9 +448,18 @@ impl App {
 
             ui.separator();
             refresh |= ui
-                .checkbox(&mut q.md5_only, "Seulement les fichiers identifiés (MD5)")
-                .on_hover_text("Écarte les notices sans empreinte : elles ne peuvent pas être téléchargées par BitTorrent.")
+                .checkbox(&mut q.downloadable_only, "Téléchargeables uniquement")
+                .on_hover_text(
+                    "Garde les notices que l'application sait récupérer : Gutenberg et arXiv en HTTPS, \
+                     ou fichier référencé dans un torrent connu.",
+                )
                 .changed();
+            if q.downloadable_only && !catalog::MAPPINGS.iter().any(|(f, _, _)| self.p.settings.root.join(f).is_file()) {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Aucune correspondance de torrents construite : seuls Gutenberg et arXiv comptent. Voir « Index locaux ».",
+                );
+            }
 
             // Languages and formats, from the facets computed at startup.
             let facets: Vec<&Facets> = catalog::installed(&self.p.settings.root)
@@ -612,7 +621,7 @@ impl App {
         // between the filter and detail panels.
         let spacing = ui.spacing().item_spacing.x * 6.0;
         let width = (ui.available_width() - spacing).max(400.0);
-        let (year, lang_w, format) = (42.0, 72.0, 52.0);
+        let (year, lang_w, format, avail_w) = (42.0, 72.0, 52.0, 18.0);
         let author = (width * 0.24).clamp(80.0, 260.0);
         let source = (width * 0.15).clamp(60.0, 170.0);
         TableBuilder::new(ui)
@@ -620,6 +629,7 @@ impl App {
             .striped(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(avail_w))
             .column(Column::remainder().clip(true))
             .column(Column::exact(author).clip(true))
             .column(Column::exact(year))
@@ -627,6 +637,9 @@ impl App {
             .column(Column::exact(format).clip(true))
             .column(Column::exact(source).clip(true))
             .header(22.0, |mut header| {
+                header.col(|ui| {
+                    ui.strong("↓").on_hover_text("Téléchargeable");
+                });
                 for title in ["Titre", "Auteur", "Année", "Langue", "Format", "Source"] {
                     header.col(|ui| {
                         ui.strong(title);
@@ -638,6 +651,12 @@ impl App {
                     let i = row.index();
                     let hit = &out.hits[i];
                     row.set_selected(self.selected == Some(i));
+                    row.col(|ui| {
+                        if hit.downloadable {
+                            ui.add(egui::Label::new(RichText::new("↓").strong().color(Color32::from_rgb(60, 170, 90))).selectable(false))
+                                .on_hover_text(availability_label(hit));
+                        }
+                    });
                     row.col(|ui| {
                         ui.add(egui::Label::new(or_dash(&hit.title)).truncate().selectable(false));
                     });
@@ -694,6 +713,7 @@ impl App {
                 line("Langue", if hit.lang.is_empty() { "—".into() } else { lang::label(&hit.lang) });
                 line("Format", or_dash(&hit.format.to_uppercase()));
                 line("Source", hit.source().label().into());
+                line("Disponibilité", availability_label(&hit));
                 line("Identifiant", hit.source_id.clone());
                 for (label, value) in hit.extra_fields() {
                     line(label, value);
@@ -734,7 +754,7 @@ impl App {
                     bridge::open_external(&format!("https://arxiv.org/abs/{id}"));
                 }
             }
-            if let Some(md5) = hit.md5.clone() {
+            if let Some(md5) = hit.md5.clone().filter(|_| hit.downloadable && hit.gutenberg_id().is_none()) {
                 let r = ui.add_enabled(self.aria2, egui::Button::new("⬇ Télécharger via BitTorrent…").min_size(egui::vec2(ui.available_width(), 24.0)));
                 let r = r.on_disabled_hover_text("Nécessite aria2 : sudo apt install aria2");
                 if r.clicked() {
@@ -1179,6 +1199,26 @@ impl App {
             });
             ui.add_space(4.0);
             ui.weak("Les commandes LibGen et Z-Library 3 rejoignent un essaim BitTorrent public pour récupérer les tables d'Anna's Archive.");
+            ui.add_space(8.0);
+            ui.strong("Correspondance avec les torrents");
+            ui.weak("Nécessaire pour savoir quelles notices sont téléchargeables par BitTorrent.");
+            egui::Grid::new("correspondances").num_columns(3).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
+                for (file, label, hint) in catalog::MAPPINGS {
+                    ui.label(*label);
+                    if root.join(file).is_file() {
+                        ui.colored_label(Color32::from_rgb(60, 170, 90), "présente");
+                    } else {
+                        ui.weak("absente");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.monospace(*hint);
+                        if ui.small_button("📋").on_hover_text("Copier la commande").clicked() {
+                            ui.ctx().copy_text(format!("cd {} && {hint}", root.display()));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
             ui.horizontal(|ui| {
                 if ui.button("Recalculer les filtres (langues, formats)").clicked() {
                     if let Some(dir) = catalog::cache_dir() {
@@ -1383,6 +1423,7 @@ impl App {
                     "sort_year" => self.p.query.sort = Sort::YearDesc,
                     "doi" => self.cli_job(ctx, format!("DOI {v}"), vec!["--doi".into(), v]),
                     "reset" => self.p.query = Query::default(),
+                    "downloadable" => self.p.query.downloadable_only = true,
                     "gutenberg_only" => self.p.query.sources = [Source::Gutenberg].into_iter().collect(),
                     "torrent" => self.confirm_torrent = self.outcome.as_ref().and_then(|o| o.hits.first().cloned()).map(|hit| BitTorrentRequest { hit }),
                     "tab" => {
@@ -1482,6 +1523,17 @@ fn facet_list(
         }
     });
     changed
+}
+
+fn availability_label(hit: &Hit) -> String {
+    match (hit.gutenberg_id(), hit.arxiv_id(), hit.downloadable, &hit.torrent) {
+        (Some(_), _, _, _) => "Téléchargement direct (Gutenberg)".into(),
+        (_, Some(_), _, _) => "Téléchargement direct (arXiv)".into(),
+        (_, _, true, Some(name)) => format!("BitTorrent : {name}"),
+        (_, _, true, None) => "BitTorrent (lot vérifié au téléchargement)".into(),
+        _ if hit.md5.is_some() => "Aucun torrent référencé pour ce fichier".into(),
+        _ => "Aucun fichier associé (notice seule)".into(),
+    }
 }
 
 fn or_dash(s: &str) -> String {
