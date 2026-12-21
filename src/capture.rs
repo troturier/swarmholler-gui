@@ -13,6 +13,8 @@ pub struct Capture {
     pub applied: bool,
     pub settle: u32,
     pub sent: bool,
+    /// Row whose hover preview is forced open (no pointer in captures).
+    pub hover_row: Option<usize>,
 }
 
 impl Capture {
@@ -24,7 +26,7 @@ impl Capture {
             .filter_map(|kv| kv.split_once('='))
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
             .collect();
-        Some(Self { path, script, applied: false, settle: 0, sent: false })
+        Some(Self { path, script, applied: false, settle: 0, sent: false, hover_row: None })
     }
 
     pub fn shoot(&mut self, ctx: &egui::Context) {

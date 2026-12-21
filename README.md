@@ -51,7 +51,9 @@ command line, so its verification logic is reused rather than rewritten.
   names the torrent.
 - Sorting by relevance (bm25), catalog order, title, author or year.
 - Paging, exact or capped result counts, and a history of recent searches.
-- Book covers in the result list and the record panel. See [Covers](#covers).
+- Book covers in the result list and the record panel. Hovering a result shows
+  the same full-size cover next to the pointer, following it. See
+  [Covers](#covers).
 - Changing a filter reruns the current search. Enter runs a new one.
 
 **Record details and actions**
@@ -323,6 +325,10 @@ hosts (`covers.zlibcdn2.com`, `static.3lib.net`, an old LibGen IP) were
 blocked or unreachable when this was written, and some countries block them
 by court order. The app does not use them.
 
+Hovering a row shows its cover at full size next to the pointer. The first
+preview appears once the pointer rests for half a second (egui's tooltip
+delay); after that it follows the pointer and switches rows immediately.
+
 Only rows on screen trigger a lookup, two at a time. Each lookup sends the
 title and author to openlibrary.org, or the book number to gutenberg.org. In
 **Paramètres** you can turn covers off, limit them to Gutenberg, or clear the
@@ -440,7 +446,8 @@ SWARMHOLLER_GUI_SCRIPT='reset=1;author=le guin;lang=french;format=epub;sort_year
 
 Script keys: `reset`, `text`, `title`, `author`, `lang`, `format`, `year_min`,
 `sort_year`, `downloadable`, `gutenberg_only`, `doi`, `torrent`,
-`download_dir`, `demo_transfers` (sample transfers in every state, no network),
+`download_dir`, `hover_row=<n>` (forces the hover preview open on row *n*),
+`demo_transfers` (sample transfers in every state, no network),
 `confirm_step=<key>` (opens a build step's confirmation), `demo_step=<key>`
 (fake running step, no script started),
 and `tab=doi|scry|downloads|transfers|indexes|settings`. The output is a PPM image.

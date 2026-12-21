@@ -729,9 +729,9 @@ impl App {
                     let i = row.index();
                     let hit = &out.hits[i];
                     row.set_selected(self.selected == Some(i));
+                    let cover = if show_covers { self.covers.get(hit, mode) } else { None };
                     if show_covers {
-                        let state = self.covers.get(hit, mode);
-                        row.col(|ui| cover_thumb(ui, state.as_ref(), egui::vec2(34.0, 50.0)));
+                        row.col(|ui| cover_thumb(ui, cover.as_ref(), egui::vec2(34.0, 50.0)));
                     }
                     row.col(|ui| {
                         if hit.downloadable {
@@ -758,8 +758,19 @@ impl App {
                     row.col(|ui| {
                         ui.add(egui::Label::new(RichText::new(hit.source().label()).weak()).truncate().selectable(false));
                     });
-                    if row.response().clicked() {
+                    let response = row.response();
+                    if response.clicked() {
                         clicked = Some(i);
+                    }
+                    // Same preview as the record panel, next to the pointer and following it.
+                    // The table's first sizing pass gives rows an empty (infinite) rect,
+                    // which would place the popup at NaN.
+                    if let Some(covers::State::Ready(uri, origin)) = cover.as_ref().filter(|_| response.rect.is_finite()) {
+                        #[cfg(debug_assertions)]
+                        if self.capture.as_ref().and_then(|c| c.hover_row) == Some(i) {
+                            response.show_tooltip_ui(|ui| cover_large(ui, uri, *origin));
+                        }
+                        response.on_hover_ui_at_pointer(|ui| cover_large(ui, uri, *origin));
                     }
                 });
             });
@@ -782,13 +793,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
             if let Some(covers::State::Ready(uri, origin)) = &cover {
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Image::new(uri.as_str()).max_size(egui::vec2(160.0, 240.0)).corner_radius(4.0));
-                    ui.weak(match origin {
-                        covers::Origin::Gutenberg => "Couverture : Project Gutenberg",
-                        covers::Origin::OpenLibrary => "Couverture indicative : Open Library (autre édition possible)",
-                    });
-                });
+                ui.vertical_centered(|ui| cover_large(ui, uri, *origin));
                 ui.add_space(6.0);
             }
             ui.label(RichText::new(or_dash(&hit.title)).heading().strong());
@@ -2105,6 +2110,7 @@ impl App {
                     }
                     "reset" => self.p.query = Query::default(),
                     "downloadable" => self.p.query.downloadable_only = true,
+                    "hover_row" => cap.hover_row = v.parse().ok(),
                     "gutenberg_only" => self.p.query.sources = [Source::Gutenberg].into_iter().collect(),
                     "torrent" => self.confirm_torrent = self.outcome.as_ref().and_then(|o| o.hits.first().cloned()).map(|hit| BitTorrentRequest { hit }),
                     "tab" => {
@@ -2209,6 +2215,23 @@ fn facet_list(
         }
     });
     changed
+}
+
+/// Full-size cover with its source, shared by the record panel and the
+/// hover preview so both look the same.
+fn cover_large(ui: &mut egui::Ui, uri: &str, origin: covers::Origin) {
+    // Fixed width: a tooltip has no width of its own, and centring in an
+    // unbounded width yields NaN positions.
+    ui.allocate_ui_with_layout(egui::vec2(200.0, 290.0), Layout::top_down(Align::Center), |ui| {
+        ui.add(egui::Image::new(uri).max_size(egui::vec2(160.0, 240.0)).corner_radius(4.0));
+        ui.add(
+            egui::Label::new(RichText::new(match origin {
+                covers::Origin::Gutenberg => "Couverture : Project Gutenberg",
+                covers::Origin::OpenLibrary => "Couverture indicative : Open Library (autre édition possible)",
+            }).weak())
+            .wrap(),
+        );
+    });
 }
 
 /// Small cover, or a neutral placeholder of the same size.
