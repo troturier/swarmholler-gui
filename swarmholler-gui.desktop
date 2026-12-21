@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Swarmholler
+Comment=Recherche locale de livres et d'articles
+Exec=@EXEC@
+Icon=accessories-dictionary
+Terminal=false
+Categories=Office;Education;
+StartupWMClass=swarmholler-gui
