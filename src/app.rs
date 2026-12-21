@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::bridge::{self, DownloadedFile, Job, JobState, Pending};
 use crate::catalog::{self, Canceller, Count, Facets, Hit, Outcome, Query, Sort, Source};
+use crate::covers::{self, Covers};
+use crate::steps;
 use crate::lang;
 use crate::transfers::{self, Status, Transfer};
 
@@ -30,6 +32,7 @@ struct Settings {
     page_size: usize,
     torrent_timeout: u32,
     max_transfers: usize,
+    covers: covers::Mode,
     theme: Theme,
 }
 
@@ -41,6 +44,7 @@ impl Default for Settings {
             page_size: 50,
             torrent_timeout: 600,
             max_transfers: 2,
+            covers: covers::Mode::GutenbergAndOpenLibrary,
             theme: Theme::System,
         }
     }
@@ -129,6 +133,13 @@ const FORMAT_PRESETS: [(&str, &[&str]); 4] = [
     ("Bandes dessinées", &["cbr", "cbz"]),
 ];
 
+/// Index build step currently or last run from the "Index locaux" tab.
+struct IndexRun {
+    key: &'static str,
+    job: Job,
+    handled: bool,
+}
+
 struct BitTorrentRequest {
     hit: Hit,
 }
@@ -155,6 +166,9 @@ pub struct App {
     // Background tasks
     jobs: Vec<(Job, Option<PathBuf>)>,
     transfer_jobs: HashMap<u64, Job>,
+    index_run: Option<IndexRun>,
+    confirm_step: Option<&'static str>,
+    covers: Covers,
     folder_pick: Option<Pending<Result<Option<PathBuf>, String>>>,
     download_dir_input: String,
     download_dir_error: Option<String>,
@@ -210,6 +224,11 @@ impl App {
             format_filter: String::new(),
             jobs: Vec::new(),
             transfer_jobs: HashMap::new(),
+            index_run: None,
+            confirm_step: None,
+            covers: Covers::new(
+                catalog::cache_dir().unwrap_or_else(std::env::temp_dir).join("covers"),
+            ),
             folder_pick: None,
             download_dir_input: String::new(),
             download_dir_error: None,
@@ -228,6 +247,7 @@ impl App {
             capture: crate::capture::Capture::from_env(),
         };
         app.download_dir_input = app.downloads_dir().display().to_string();
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         app.apply_theme(&cc.egui_ctx);
         app.load_facets(&cc.egui_ctx);
         app
@@ -285,6 +305,7 @@ impl App {
         let canceller = self.canceller.clone();
         self.page = page;
         self.selected = None;
+        self.covers.forget_queue();
         self.search_error = None;
         if page == 0 && !query.is_empty() {
             self.p.history.retain(|q| q != &query);
@@ -380,9 +401,15 @@ impl App {
             ui.add_space(12.0);
             let active = self.p.transfers.iter().filter(|t| t.status.is_active()).count();
             for (tab, label) in TABS {
-                let label = if tab == Tab::Transfers && active > 0 { format!("{label} ({active})") } else { label.to_string() };
+                let building = self.index_run.as_ref().is_some_and(|r| r.job.state() == JobState::Running);
+                let label = match tab {
+                    Tab::Transfers if active > 0 => format!("{label} ({active})"),
+                    Tab::Indexes if building => format!("{label} (en cours)"),
+                    _ => label.to_string(),
+                };
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
+                    self.aria2 = bridge::which("aria2c").is_some();
                     match tab {
                         Tab::Downloads => self.refresh_downloads(),
                         Tab::Indexes if self.inventory.is_none() && self.inventory_pending.is_none() => {
@@ -394,6 +421,10 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Only when the tabs leave room for it.
+                if ui.available_width() < 200.0 {
+                    return;
+                }
                 let installed = catalog::installed(&self.p.settings.root);
                 let records: u64 = installed.iter().filter_map(|s| self.facets.get(s.key)).map(|f| f.records).sum();
                 if installed.is_empty() {
@@ -656,11 +687,14 @@ impl App {
         }
 
         let mut clicked = None;
-        let text_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let mode = self.p.settings.covers;
+        let show_covers = mode != covers::Mode::Off;
+        let text_height = if show_covers { 56.0 } else { ui.text_style_height(&egui::TextStyle::Body) + 6.0 };
         // Widths derived from the space left each frame, so the table always fits
         // between the filter and detail panels.
         let spacing = ui.spacing().item_spacing.x * 6.0;
-        let width = (ui.available_width() - spacing).max(400.0);
+        let cover_w = if show_covers { 38.0 } else { 0.0 };
+        let width = (ui.available_width() - spacing - cover_w).max(400.0);
         let (year, lang_w, format, avail_w) = (42.0, 72.0, 52.0, 18.0);
         let author = (width * 0.24).clamp(80.0, 260.0);
         let source = (width * 0.15).clamp(60.0, 170.0);
@@ -669,6 +703,7 @@ impl App {
             .striped(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
+            .columns(Column::exact(cover_w), usize::from(show_covers))
             .column(Column::exact(avail_w))
             .column(Column::remainder().clip(true))
             .column(Column::exact(author).clip(true))
@@ -677,6 +712,9 @@ impl App {
             .column(Column::exact(format).clip(true))
             .column(Column::exact(source).clip(true))
             .header(22.0, |mut header| {
+                if show_covers {
+                    header.col(|_| {});
+                }
                 header.col(|ui| {
                     ui.strong("↓").on_hover_text("Téléchargeable");
                 });
@@ -691,6 +729,10 @@ impl App {
                     let i = row.index();
                     let hit = &out.hits[i];
                     row.set_selected(self.selected == Some(i));
+                    if show_covers {
+                        let state = self.covers.get(hit, mode);
+                        row.col(|ui| cover_thumb(ui, state.as_ref(), egui::vec2(34.0, 50.0)));
+                    }
                     row.col(|ui| {
                         if hit.downloadable {
                             ui.add(egui::Label::new(RichText::new("↓").strong().color(Color32::from_rgb(60, 170, 90))).selectable(false))
@@ -736,8 +778,19 @@ impl App {
             ui.weak("Sélectionnez une notice pour voir le détail.");
             return;
         };
+        let cover = self.covers.get(&hit, self.p.settings.covers);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
+            if let Some(covers::State::Ready(uri, origin)) = &cover {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new(uri.as_str()).max_size(egui::vec2(160.0, 240.0)).corner_radius(4.0));
+                    ui.weak(match origin {
+                        covers::Origin::Gutenberg => "Couverture : Project Gutenberg",
+                        covers::Origin::OpenLibrary => "Couverture indicative : Open Library (autre édition possible)",
+                    });
+                });
+                ui.add_space(6.0);
+            }
             ui.label(RichText::new(or_dash(&hit.title)).heading().strong());
             if !hit.author.is_empty() {
                 ui.label(RichText::new(&hit.author).italics());
@@ -812,7 +865,7 @@ impl App {
             }
             if wide(ui, "📚 Chercher sur Open Library").on_hover_text("Prêt numérique légal et autres éditions").clicked() {
                 let q = format!("{} {}", hit.title, hit.author);
-                bridge::open_external(&format!("https://openlibrary.org/search?q={}", url_encode(&q)));
+                bridge::open_external(&format!("https://openlibrary.org/search?q={}", covers::url_encode(&q)));
             }
             if wide(ui, "📋 Copier la notice").clicked() {
                 let mut text = format!("{}\n{}\n", hit.title, hit.author);
@@ -1200,12 +1253,18 @@ impl App {
 
     fn indexes_ui(&mut self, ui: &mut egui::Ui) {
         let root = self.root();
+        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.heading("Index de recherche");
+            ui.horizontal(|ui| {
+                ui.heading("Index de recherche");
+                if let Some(free) = steps::free_space(&root) {
+                    ui.weak(format!("· {} libres sur le disque de Swarmholler", fmt_size(free)));
+                }
+            });
             ui.weak("L'application interroge directement ces bases SQLite, en lecture seule.");
             ui.add_space(6.0);
-            egui::Grid::new("index").num_columns(4).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                for t in ["Catalogue", "État", "Notices", "Construction"] {
+            egui::Grid::new("index").num_columns(3).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
+                for t in ["Catalogue", "État", "Notices"] {
                     ui.strong(t);
                 }
                 ui.end_row();
@@ -1219,45 +1278,151 @@ impl App {
                         ui.weak("absent");
                         ui.weak("—");
                     }
-                    ui.horizontal(|ui| {
-                        ui.monospace(spec.build_hint);
-                        if ui.small_button("📋").on_hover_text("Copier la commande").clicked() {
-                            ui.ctx().copy_text(format!("cd {} && {}", root.display(), spec.build_hint));
-                        }
-                    });
                     ui.end_row();
                 }
             });
+            if ui.button("Recalculer les filtres (langues, formats)").clicked() {
+                // Facet files only: the cover cache shares the folder.
+                if let Some(dir) = catalog::cache_dir() {
+                    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        if e.file_name().to_string_lossy().starts_with("facets-") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+                self.load_facets(&ctx);
+            }
+
+            ui.separator();
+            ui.heading("Construire les index");
+            ui.weak(
+                "Chaque étape lance un script de Swarmholler depuis son dossier. Une seule étape à la fois. \
+                 Les étapes grisées attendent un prérequis.",
+            );
             ui.add_space(4.0);
-            ui.weak("Les commandes LibGen et Z-Library 3 rejoignent un essaim BitTorrent public pour récupérer les tables d'Anna's Archive.");
-            ui.add_space(8.0);
-            ui.strong("Correspondance avec les torrents");
-            ui.weak("Nécessaire pour savoir quelles notices sont téléchargeables par BitTorrent.");
-            egui::Grid::new("correspondances").num_columns(3).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                for (file, label, hint) in catalog::MAPPINGS {
-                    ui.label(*label);
-                    if root.join(file).is_file() {
-                        ui.colored_label(Color32::from_rgb(60, 170, 90), "présente");
-                    } else {
-                        ui.weak("absente");
-                    }
+            let busy = self.index_run.as_ref().is_some_and(|r| r.job.state() == JobState::Running);
+            let mut launch = None;
+            let mut cancel = false;
+            let mut clean: Option<Vec<PathBuf>> = None;
+            for step in steps::STEPS {
+                let state = step.state(&root);
+                let run = self.index_run.as_ref().filter(|r| r.key == step.key);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.monospace(*hint);
-                        if ui.small_button("📋").on_hover_text("Copier la commande").clicked() {
-                            ui.ctx().copy_text(format!("cd {} && {hint}", root.display()));
-                        }
+                        let (badge, color) = match (&state, run.map(|r| r.job.state())) {
+                            (_, Some(JobState::Running)) => ("En cours", ui.visuals().hyperlink_color),
+                            (steps::State::Done, _) => ("Fait", Color32::from_rgb(60, 170, 90)),
+                            (steps::State::Ready, _) => ("Prête", ui.visuals().text_color()),
+                            (steps::State::Leftover(_), _) => ("Interrompue", ui.visuals().warn_fg_color),
+                            (steps::State::Blocked(_), _) => ("Prérequis manquant", ui.visuals().weak_text_color()),
+                        };
+                        ui.colored_label(color, RichText::new(badge).strong());
+                        ui.label(RichText::new(step.title).strong());
+                        let net = match step.net {
+                            steps::Net::BitTorrent => RichText::new(step.net.label()).color(ui.visuals().warn_fg_color),
+                            _ => RichText::new(step.net.label()).weak(),
+                        };
+                        ui.label(net);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if run.is_some_and(|r| r.job.state() == JobState::Running) {
+                                if ui.button("Annuler").clicked() {
+                                    cancel = true;
+                                }
+                            } else {
+                                let label = match state {
+                                    steps::State::Done if step.resumable => Some("Reprendre / mettre à jour"),
+                                    steps::State::Done => None,
+                                    _ => Some("Lancer…"),
+                                };
+                                if let Some(label) = label {
+                                    let ready = matches!(state, steps::State::Ready | steps::State::Done);
+                                    let r = ui.add_enabled(ready && !busy, egui::Button::new(label));
+                                    let r = if busy { r.on_disabled_hover_text("Une autre étape est en cours.") } else { r };
+                                    if r.clicked() {
+                                        launch = Some(step.key);
+                                    }
+                                }
+                            }
+                            if ui.small_button("📋").on_hover_text("Copier la commande équivalente").clicked() {
+                                ui.ctx().copy_text(format!("cd {} && {}", root.display(), step.shell()));
+                            }
+                        });
                     });
-                    ui.end_row();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Recalculer les filtres (langues, formats)").clicked() {
-                    if let Some(dir) = catalog::cache_dir() {
-                        let _ = std::fs::remove_dir_all(dir);
+                    ui.label(step.what);
+                    ui.weak(step.cost);
+                    match &state {
+                        steps::State::Blocked(missing) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, format!("Il manque : {}", missing.join(", ")));
+                        }
+                        steps::State::Leftover(files) => {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    "Une construction interrompue a laissé un fichier temporaire qui bloque la suivante.",
+                                );
+                                let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
+                                if ui.add_enabled(!busy, egui::Button::new(format!("Supprimer {}", names.join(", ")))).clicked() {
+                                    clean = Some(files.clone());
+                                }
+                            });
+                        }
+                        _ => {}
                     }
-                    self.load_facets(ui.ctx());
+                    if let Some(run) = run {
+                        let state = run.job.state();
+                        let log = run.job.log.lock().unwrap().clone();
+                        match &state {
+                            JobState::Running => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.weak(format!("{} s", run.job.started.elapsed().as_secs()));
+                                    if let Some(last) = log.last() {
+                                        ui.add(egui::Label::new(RichText::new(transfers::strip_ansi(last)).monospace()).truncate());
+                                    }
+                                });
+                            }
+                            JobState::Done(_) => {
+                                ui.colored_label(Color32::from_rgb(60, 170, 90), "Terminé.");
+                            }
+                            JobState::Failed(e) => {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("Échec : {e}"));
+                            }
+                            JobState::Cancelled => {
+                                ui.weak("Annulé.");
+                            }
+                        }
+                        if !log.is_empty() {
+                            egui::CollapsingHeader::new(format!("Journal ({} lignes)", log.len()))
+                                .id_salt(("journal-index", step.key))
+                                .default_open(state == JobState::Running)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+                                        for line in log.iter().rev().take(400).rev() {
+                                            ui.monospace(transfers::strip_ansi(line));
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if cancel {
+                if let Some(run) = &self.index_run {
+                    run.job.cancel();
                 }
-            });
+            }
+            if let Some(files) = clean {
+                for f in files {
+                    if let Err(e) = std::fs::remove_file(&f) {
+                        self.notify(format!("Suppression impossible de {} : {e}", f.display()));
+                    }
+                }
+            }
+            if let Some(key) = launch {
+                self.confirm_step = Some(key);
+            }
 
             ui.separator();
             ui.heading("Outils");
@@ -1267,6 +1432,7 @@ impl App {
                     ("Python", Some(python.display().to_string())),
                     ("curl", bridge::which("curl").map(|p| p.display().to_string())),
                     ("aria2c (BitTorrent)", bridge::which("aria2c").map(|p| p.display().to_string())),
+                    ("xz (SciMag)", bridge::which("xz").map(|p| p.display().to_string())),
                     ("Clé Scry", bridge::scry_key_present().then(|| "présente".to_string())),
                 ];
                 for (name, found) in checks {
@@ -1278,12 +1444,6 @@ impl App {
                     ui.end_row();
                 }
             });
-            if !self.aria2 {
-                ui.horizontal(|ui| {
-                    ui.weak("Installer aria2 :");
-                    ui.monospace("sudo apt install aria2");
-                });
-            }
 
             ui.separator();
             ui.horizontal(|ui| {
@@ -1306,6 +1466,77 @@ impl App {
                 None => {}
             }
         });
+    }
+
+    fn step_modal(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.confirm_step else { return };
+        let Some(step) = steps::STEPS.iter().find(|s| s.key == key) else { return };
+        let mut close = false;
+        let mut start = false;
+        egui::Modal::new(egui::Id::unique("confirmer-etape")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading(step.title);
+            ui.add_space(6.0);
+            ui.label(step.what);
+            ui.add_space(4.0);
+            egui::Grid::new("etape").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.weak("Réseau");
+                ui.label(step.net.label());
+                ui.end_row();
+                ui.weak("Volume et durée");
+                ui.label(step.cost);
+                ui.end_row();
+                ui.weak("Commande");
+                ui.monospace(step.shell());
+                ui.end_row();
+            });
+            if step.net == steps::Net::BitTorrent {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Votre adresse IP et l'empreinte du torrent seront visibles des autres pairs, et aria2 peut envoyer des morceaux pendant le transfert.",
+                );
+            }
+            ui.add_space(6.0);
+            ui.weak("Le journal s'affiche sous l'étape. Fermer l'application interrompt la construction.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Annuler").clicked() {
+                    close = true;
+                }
+                if ui.button(RichText::new("Lancer").strong()).clicked() {
+                    start = true;
+                }
+            });
+        });
+        if start {
+            let root = self.root();
+            let job = Job::spawn_seq(step.title.to_string(), step.commands(&root), ctx.clone(), None);
+            self.index_run = Some(IndexRun { key: step.key, job, handled: false });
+        }
+        if close || start {
+            self.confirm_step = None;
+        }
+    }
+
+    /// After a build step: reload what depends on the indexes.
+    fn poll_index_run(&mut self, ctx: &egui::Context) {
+        let Some(run) = &mut self.index_run else { return };
+        match run.job.state() {
+            JobState::Running => ctx.request_repaint_after(std::time::Duration::from_millis(500)),
+            state if !run.handled => {
+                run.handled = true;
+                if matches!(state, JobState::Done(_)) {
+                    let title = run.job.title.clone();
+                    self.load_facets(ctx);
+                    self.aria2 = bridge::which("aria2c").is_some();
+                    let root = self.root();
+                    self.inventory_pending = Some(Pending::spawn(ctx, move || bridge::inventory(&root)));
+                    self.notify(format!("Étape terminée : {title}"));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -1346,6 +1577,33 @@ impl App {
             ui.end_row();
             ui.label("Délai BitTorrent (secondes)");
             ui.add(egui::DragValue::new(&mut self.p.settings.torrent_timeout).range(30..=7200));
+            ui.end_row();
+            ui.label("Couvertures");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("couvertures")
+                        .selected_text(self.p.settings.covers.label())
+                        .show_ui(ui, |ui| {
+                            for m in covers::Mode::ALL {
+                                ui.selectable_value(&mut self.p.settings.covers, m, m.label());
+                            }
+                        });
+                    let size: u64 = std::fs::read_dir(self.covers.dir())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| e.metadata().ok())
+                        .map(|m| m.len())
+                        .sum();
+                    if ui.button(format!("Vider le cache ({})", fmt_size(size))).clicked() {
+                        self.covers.clear_cache();
+                    }
+                });
+                ui.weak(
+                    "Chaque couverture affichée envoie une requête à gutenberg.org ou à openlibrary.org (titre et auteur). \
+                     Les images sont gardées en cache.",
+                );
+            });
             ui.end_row();
             ui.label("Thème");
             ui.horizontal(|ui| {
@@ -1692,6 +1950,8 @@ impl eframe::App for App {
             self.refresh_downloads();
         }
         self.poll_transfers(&ctx);
+        self.poll_index_run(&ctx);
+        self.covers.pump(&ctx);
 
         if !self.jobs.is_empty() {
             egui::Panel::bottom("taches").resizable(true).default_size(120.0).show(ui, |ui| {
@@ -1745,6 +2005,7 @@ impl eframe::App for App {
         }
 
         self.torrent_modal(&ctx);
+        self.step_modal(&ctx);
         #[cfg(debug_assertions)]
         self.drive_capture(&ctx);
     }
@@ -1755,6 +2016,9 @@ impl eframe::App for App {
 
     /// Jobs run in their own process group, so they would outlive the window.
     fn on_exit(&mut self) {
+        if let Some(run) = &self.index_run {
+            run.job.cancel();
+        }
         for job in self.transfer_jobs.values() {
             job.cancel();
         }
@@ -1831,6 +2095,14 @@ impl App {
                     }
                     "demo_transfers" => self.demo_transfers(ctx),
                     "download_dir" => self.set_download_dir(ctx, PathBuf::from(v)),
+                    "confirm_step" => self.confirm_step = steps::STEPS.iter().find(|s| s.key == v).map(|s| s.key),
+                    "demo_step" => {
+                        // Fake run for screenshots: no Swarmholler script is started.
+                        let mut cmd = std::process::Command::new("sh");
+                        cmd.args(["-c", "echo 'verified data/arxiv-metadata.parquet'; echo '3224542 distinct IDs'; sleep 30"]);
+                        let key = steps::STEPS.iter().find(|s| s.key == v).map(|s| s.key).unwrap_or("arxiv");
+                        self.index_run = Some(IndexRun { key, job: Job::spawn_seq("démo".into(), vec![cmd], ctx.clone(), None), handled: false });
+                    }
                     "reset" => self.p.query = Query::default(),
                     "downloadable" => self.p.query.downloadable_only = true,
                     "gutenberg_only" => self.p.query.sources = [Source::Gutenberg].into_iter().collect(),
@@ -1852,7 +2124,11 @@ impl App {
             if search {
                 self.start_search(ctx, 0);
             }
-        } else if cap.applied && self.pending_search.is_none() && !self.jobs.iter().any(|(j, _)| j.state() == JobState::Running) {
+        } else if cap.applied
+            && self.pending_search.is_none()
+            && self.covers.is_idle()
+            && !self.jobs.iter().any(|(j, _)| j.state() == JobState::Running)
+        {
             cap.settle += 1;
             if cap.settle == 3 && cap.script.iter().any(|(k, _)| k == "torrent") {
                 self.confirm_torrent = self.outcome.as_ref().and_then(|o| o.hits.first().cloned()).map(|hit| BitTorrentRequest { hit });
@@ -1935,6 +2211,25 @@ fn facet_list(
     changed
 }
 
+/// Small cover, or a neutral placeholder of the same size.
+fn cover_thumb(ui: &mut egui::Ui, state: Option<&covers::State>, size: egui::Vec2) {
+    match state {
+        Some(covers::State::Ready(uri, _)) => {
+            ui.add(egui::Image::new(uri.as_str()).fit_to_exact_size(size).corner_radius(2.0));
+        }
+        Some(covers::State::Loading) => {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+            ui.put(rect, egui::Spinner::new().size(12.0));
+        }
+        _ => {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "📖", egui::FontId::proportional(14.0), ui.visuals().weak_text_color());
+        }
+    }
+}
+
 /// Plain-French explanation for the CLI's usual BitTorrent errors.
 fn transfer_hint(message: &str) -> String {
     let hint = if message.contains("No unique release mapped") {
@@ -1986,15 +2281,6 @@ fn saved_path(line: &str) -> Option<PathBuf> {
     (path.is_absolute() && path.is_file()).then_some(path)
 }
 
-fn url_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            b' ' => "+".into(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
 
 /// Integer with narrow no-break spaces as thousands separators.
 pub fn fmt_int(n: u64) -> String {
@@ -2039,6 +2325,5 @@ mod tests {
         assert_eq!(fmt_int(11_861_725), "11\u{202F}861\u{202F}725");
         assert_eq!(fmt_int(42), "42");
         assert_eq!(fmt_size(1_834_164_224), "1,7 Go");
-        assert_eq!(url_encode("Le Guin é"), "Le+Guin+%C3%A9");
     }
 }

@@ -32,7 +32,6 @@ pub struct Spec {
     direct: Option<&'static str>,
     source: &'static str,
     extra: &'static str,
-    pub build_hint: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +58,6 @@ pub const SPECS: &[Spec] = &[
         direct: Some("b.source_id < 0"),
         source: "b.source_id",
         extra: "null",
-        build_hint: ".venv/bin/python fetch.py && .venv/bin/python build.py",
     },
     Spec {
         key: "libgen",
@@ -76,7 +74,6 @@ pub const SPECS: &[Spec] = &[
         direct: None,
         source: "'libgenrs:'||b.family||':'||b.id",
         extra: "b.family",
-        build_hint: "python3 aa_sync.py bootstrap && python3 aa_sync.py tables && python3 libgen.py build",
     },
     Spec {
         key: "zlib3",
@@ -93,7 +90,6 @@ pub const SPECS: &[Spec] = &[
         direct: None,
         source: "'zlib3:'||b.zlibrary_id",
         extra: "b.isbns",
-        build_hint: ".venv/bin/python zlib3.py build",
     },
     Spec {
         key: "arxiv",
@@ -110,7 +106,6 @@ pub const SPECS: &[Spec] = &[
         direct: Some("1"),
         source: "b.id",
         extra: "null",
-        build_hint: ".venv/bin/python arxiv_index.py build",
     },
 ];
 

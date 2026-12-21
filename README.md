@@ -13,7 +13,7 @@ command line, so its verification logic is reused rather than rewritten.
 > This is an unofficial companion project. It is not affiliated with the
 > Swarmholler authors or with Anna's Archive.
 
-![Search with language, format and year filters](docs/search.png)
+![Search with covers and the "downloadable only" filter](docs/search.png)
 
 ## Contents
 
@@ -51,6 +51,7 @@ command line, so its verification logic is reused rather than rewritten.
   names the torrent.
 - Sorting by relevance (bm25), catalog order, title, author or year.
 - Paging, exact or capped result counts, and a history of recent searches.
+- Book covers in the result list and the record panel. See [Covers](#covers).
 - Changing a filter reruns the current search. Enter runs a new one.
 
 **Record details and actions**
@@ -71,9 +72,11 @@ command line, so its verification logic is reused rather than rewritten.
   download folder.
 - *Transferts BitTorrent*: the BitTorrent queue. See
   [BitTorrent transfers](#bittorrent-transfers).
-- *Index locaux*: which indexes are installed, how big they are, how to build
-  the missing ones, whether `curl`, `aria2c` and a Scry key are available,
-  and Swarmholler's `inventory.py` report.
+- *Index locaux*: which indexes are installed and **runs the build steps**
+  for you. Each step shows its prerequisites, network use and size, asks for
+  confirmation, then streams its log with a cancel button. Also shows free
+  disk space, whether `curl`, `aria2c`, `xz` and a Scry key are available, and
+  Swarmholler's `inventory.py` report.
 - *Paramètres*: Swarmholler folder, **download folder** (typed or picked with
   the desktop's folder dialog), results per page, number of simultaneous
   BitTorrent transfers, BitTorrent timeout, light/dark/system theme.
@@ -152,7 +155,16 @@ Quick check, no index needed (downloads one open-access paper into
 
 ## 2. Build the catalogs
 
-Run every command from the Swarmholler folder. Each index is independent:
+You can run every step below from the app's **Index locaux** tab instead of a
+terminal: build the app first (step 3), open the tab, and click "Lancer…" on
+each step. The tab greys out steps whose prerequisites are missing and lists
+what they need. It runs one step at a time, asks for confirmation (with an
+explicit warning for BitTorrent steps), and offers to delete the temporary
+file an interrupted build leaves behind (`building.db`, `mapping.db`).
+
+![Index tab with a build step waiting for confirmation](docs/indexes.png)
+
+To use a terminal instead, run every command from the Swarmholler folder. Each index is independent:
 build only what you need. Figures marked *measured* come from building on the
 author's machine. The others come from
 [Swarmholler's guide](https://github.com/emberian/swarmholler/blob/main/GUIDE.md).
@@ -296,6 +308,26 @@ Accents are ignored (`miserables` finds `Misérables`). A word that appears in
 millions of records with relevance sorting can take a few seconds. Add a
 filter if a search times out.
 
+### Covers
+
+Covers come from two sources, cached in `~/.cache/swarmholler-gui/covers/`:
+
+- **Project Gutenberg** covers, for Gutenberg records.
+- **Open Library**: the app searches Open Library by main title and first
+  author, then downloads the matching cover. It shows the work, not always
+  the exact edition, and the record panel says so. French editions are found
+  less often than English ones.
+
+The Z-Library data does carry a `cover_url` for most records, but those
+hosts (`covers.zlibcdn2.com`, `static.3lib.net`, an old LibGen IP) were
+blocked or unreachable when this was written, and some countries block them
+by court order. The app does not use them.
+
+Only rows on screen trigger a lookup, two at a time. Each lookup sends the
+title and author to openlibrary.org, or the book number to gutenberg.org. In
+**Paramètres** you can turn covers off, limit them to Gutenberg, or clear the
+cache.
+
 ### BitTorrent transfers
 
 ![BitTorrent transfer queue](docs/transfers.png)
@@ -326,6 +358,8 @@ transfers are active.
 | Action | What leaves your machine |
 |---|---|
 | Local search, filters | Nothing |
+| Covers (if enabled) | Title and author to openlibrary.org, or the book number to gutenberg.org |
+| Index build steps | Depends on the step: HTTPS (Hugging Face, Wayback Machine, figshare) or a public BitTorrent swarm. The tab says which before you confirm |
 | Gutenberg EPUB/text, arXiv PDF | An HTTPS request to gutenberg.org or arxiv.org |
 | Article par DOI | The DOI goes to OpenAlex, then a request goes to the PDF host |
 | Recherche en ligne (Scry) | Your query goes to Scry |
@@ -346,6 +380,7 @@ got the expected bytes, not that the file is safe or correctly attributed.
 |---|---|
 | `~/.local/share/swarmholler-gui/app.ron` | Settings (including the download folder), last search, search history, BitTorrent transfer list |
 | `~/.cache/swarmholler-gui/` | Facet cache, keyed on each index's size and date. Safe to delete |
+| `~/.cache/swarmholler-gui/covers/` | Cover images (`.jpg`) and "no cover" markers (`.none`). Safe to delete |
 | `SWARMHOLLER_ROOT` | Environment variable that overrides the Swarmholler folder |
 | `<swarmholler>/downloads/` | Default download folder |
 
@@ -366,6 +401,8 @@ cache after you rebuild an index.
 | Scry tab says the key is missing | Set `SCRY_API_KEY` or create `~/.scry-key`, then restart |
 | `python3 -m venv` fails | See [Install Swarmholler](#1-install-swarmholler) (uv fallback) |
 | Language list empty for a while at startup | Facets are being computed (about 8 s the first time) |
+| Few covers for French books | Open Library has fewer French editions. Gutenberg records always have one |
+| A build step says "Interrompue" | An earlier run was cancelled and left a temporary file. Click the "Supprimer …" button under the step, then run it again |
 
 ## Development
 
@@ -374,6 +411,8 @@ src/
 ├── main.rs      window setup
 ├── app.rs       all UI code (French strings)
 ├── catalog.rs   per-index schemas, query builder, facets
+├── covers.rs    Gutenberg and Open Library covers, disk cache
+├── steps.rs     index build steps, prerequisites, free space
 ├── lang.rs      language normalisation and French labels
 ├── bridge.rs    Python CLI, curl, background jobs
 ├── transfers.rs BitTorrent queue records, aria2c progress parsing, folder picker
@@ -382,7 +421,8 @@ src/
 
 ```sh
 cargo test                           # unit tests on a tiny generated database
-cargo test --release -- --ignored    # timings against your real catalog
+cargo test --release -- --ignored    # timings against your real catalog, and a
+                                     # local re-run of the bootstrap step
 ```
 
 The ignored test looks for the catalog in the parent folder, or in
@@ -401,6 +441,8 @@ SWARMHOLLER_GUI_SCRIPT='reset=1;author=le guin;lang=french;format=epub;sort_year
 Script keys: `reset`, `text`, `title`, `author`, `lang`, `format`, `year_min`,
 `sort_year`, `downloadable`, `gutenberg_only`, `doi`, `torrent`,
 `download_dir`, `demo_transfers` (sample transfers in every state, no network),
+`confirm_step=<key>` (opens a build step's confirmation), `demo_step=<key>`
+(fake running step, no script started),
 and `tab=doi|scry|downloads|transfers|indexes|settings`. The output is a PPM image.
 
 ## Limitations

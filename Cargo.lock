@@ -875,6 +875,7 @@ dependencies = [
  "ahash",
  "egui",
  "enum-map",
+ "image",
  "itertools",
  "log",
  "mime_guess2",
@@ -1619,6 +1620,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3225,6 +3228,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "image",
  "rusqlite",
  "serde",
  "serde_json",

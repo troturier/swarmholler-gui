@@ -5,7 +5,9 @@ mod bridge;
 #[cfg(debug_assertions)]
 mod capture;
 mod catalog;
+mod covers;
 mod lang;
+mod steps;
 mod transfers;
 
 fn main() -> eframe::Result {

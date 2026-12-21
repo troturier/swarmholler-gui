@@ -75,28 +75,56 @@ pub struct Job {
 impl Job {
     /// `staged`: (partial file, destination), renamed on success and
     /// removed otherwise.
-    pub fn spawn(title: String, mut cmd: Command, ctx: eframe::egui::Context, staged: Option<(PathBuf, PathBuf)>) -> Job {
+    pub fn spawn(title: String, cmd: Command, ctx: eframe::egui::Context, staged: Option<(PathBuf, PathBuf)>) -> Job {
+        Self::spawn_seq(title, vec![cmd], ctx, staged)
+    }
+
+    /// Runs commands one after the other, stopping at the first failure.
+    pub fn spawn_seq(
+        title: String,
+        cmds: Vec<Command>,
+        ctx: eframe::egui::Context,
+        staged: Option<(PathBuf, PathBuf)>,
+    ) -> Job {
         let log = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(JobState::Running));
-        let child_slot = Arc::new(Mutex::new(None));
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-        // Unbuffered Python output so progress shows up live.
-        cmd.env("PYTHONUNBUFFERED", "1");
-        // Own process group: cancelling also stops aria2c or curl started underneath.
-        cmd.process_group(0);
-        match cmd.spawn() {
-            Err(e) => *state.lock().unwrap() = JobState::Failed(format!("Lancement impossible : {e}")),
-            Ok(mut child) => {
-                let readers: Vec<Box<dyn std::io::Read + Send>> = vec![
-                    Box::new(child.stdout.take().unwrap()),
-                    Box::new(child.stderr.take().unwrap()),
-                ];
-                *child_slot.lock().unwrap() = Some(child);
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let (log_w, state_w, slot) = (log.clone(), state.clone(), child_slot.clone());
+        std::thread::spawn(move || {
+            let total = cmds.len();
+            let mut outcome: Result<String, String> = Ok(String::new());
+            for (n, mut cmd) in cmds.into_iter().enumerate() {
+                if *state_w.lock().unwrap() != JobState::Running {
+                    break;
+                }
+                if total > 1 {
+                    log_w.lock().unwrap().push(format!("▶ Étape {}/{total} : {}", n + 1, describe(&cmd)));
+                }
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+                // Unbuffered Python output so progress shows up live.
+                cmd.env("PYTHONUNBUFFERED", "1");
+                // Own process group: cancelling also stops aria2c or curl started underneath.
+                cmd.process_group(0);
+                let mut child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(e) => {
+                        outcome = Err(format!("Lancement impossible : {e}"));
+                        break;
+                    }
+                };
+                let readers: Vec<Box<dyn std::io::Read + Send>> =
+                    vec![Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+                let pid = child.id();
+                *slot.lock().unwrap() = Some(child);
+                // cancel() may have run before the child was stored.
+                if *state_w.lock().unwrap() != JobState::Running {
+                    kill_group(pid);
+                }
                 let stdout_last = Arc::new(Mutex::new(String::new()));
                 let stderr_last = Arc::new(Mutex::new(String::new()));
                 let mut threads = Vec::new();
                 for (i, reader) in readers.into_iter().enumerate() {
-                    let log = log.clone();
+                    let log = log_w.clone();
                     let last = if i == 0 { stdout_last.clone() } else { stderr_last.clone() };
                     let ctx = ctx.clone();
                     threads.push(std::thread::spawn(move || {
@@ -112,49 +140,49 @@ impl Job {
                         }
                     }));
                 }
-                let state_w = state.clone();
-                let slot = child_slot.clone();
-                std::thread::spawn(move || {
-                    for t in threads {
-                        let _ = t.join();
+                for t in threads {
+                    let _ = t.join();
+                }
+                let status = loop {
+                    let mut guard = slot.lock().unwrap();
+                    let Some(child) = guard.as_mut() else { break None };
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) => {}
+                        Err(_) => break None,
                     }
-                    let status = loop {
-                        let mut guard = slot.lock().unwrap();
-                        let Some(child) = guard.as_mut() else { break None };
-                        match child.try_wait() {
-                            Ok(Some(status)) => break Some(status),
-                            Ok(None) => {}
-                            Err(_) => break None,
-                        }
-                        drop(guard);
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    };
-                    let mut st = state_w.lock().unwrap();
-                    let success = status.is_some_and(|s| s.success());
-                    let mut rename_error = None;
-                    if let Some((part, dest)) = &staged {
-                        if success && *st == JobState::Running {
-                            rename_error = std::fs::rename(part, dest).err();
-                        } else {
-                            let _ = std::fs::remove_file(part);
-                        }
-                    }
-                    if *st == JobState::Running {
-                        *st = match status {
-                            _ if rename_error.is_some() => JobState::Failed(format!("Renommage impossible : {}", rename_error.unwrap())),
-                            Some(s) if s.success() => JobState::Done(stdout_last.lock().unwrap().clone()),
-                            _ => {
-                                let err = stderr_last.lock().unwrap().clone();
-                                // argparse prefixes its errors with "swarmholler: error: ".
-                                let err = err.split(": error: ").last().unwrap_or(&err).to_string();
-                                JobState::Failed(if err.is_empty() { "Échec sans message".into() } else { err })
-                            }
-                        };
-                    }
-                    ctx.request_repaint();
-                });
+                    drop(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                };
+                if status.is_some_and(|s| s.success()) {
+                    outcome = Ok(stdout_last.lock().unwrap().clone());
+                } else {
+                    let err = stderr_last.lock().unwrap().clone();
+                    // argparse prefixes its errors with "swarmholler: error: ".
+                    let err = err.split(": error: ").last().unwrap_or(&err).to_string();
+                    outcome = Err(if err.is_empty() { "Échec sans message".into() } else { err });
+                    break;
+                }
             }
-        }
+            let mut st = state_w.lock().unwrap();
+            let mut outcome = outcome;
+            if let Some((part, dest)) = &staged {
+                if outcome.is_ok() && *st == JobState::Running {
+                    if let Err(e) = std::fs::rename(part, dest) {
+                        outcome = Err(format!("Renommage impossible : {e}"));
+                    }
+                } else {
+                    let _ = std::fs::remove_file(part);
+                }
+            }
+            if *st == JobState::Running {
+                *st = match outcome {
+                    Ok(msg) => JobState::Done(msg),
+                    Err(e) => JobState::Failed(e),
+                };
+            }
+            ctx.request_repaint();
+        });
         Job { title, started: Instant::now(), log, state, child: child_slot }
     }
 
@@ -162,10 +190,7 @@ impl Job {
         let mut st = self.state.lock().unwrap();
         if *st == JobState::Running {
             if let Some(child) = self.child.lock().unwrap().as_mut() {
-                let _ = Command::new("kill")
-                    .args(["-TERM", "--", &format!("-{}", child.id())])
-                    .stderr(Stdio::null())
-                    .status();
+                kill_group(child.id());
                 let _ = child.kill();
             }
             *st = JobState::Cancelled;
@@ -175,6 +200,23 @@ impl Job {
     pub fn state(&self) -> JobState {
         self.state.lock().unwrap().clone()
     }
+}
+
+/// Stops a process group created with `process_group(0)`.
+fn kill_group(pgid: u32) {
+    let _ = Command::new("kill").args(["-TERM", "--", &format!("-{pgid}")]).stderr(Stdio::null()).status();
+}
+
+/// "python build.py" style label for the log.
+fn describe(cmd: &Command) -> String {
+    std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|a| {
+            let a = a.to_string_lossy();
+            a.rsplit('/').next().unwrap_or(&a).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Result of a background computation.
@@ -288,6 +330,18 @@ mod tests {
         let mut ko = Command::new("sh");
         ko.args(["-c", "echo 'swarmholler: error: Expected a 32-digit MD5' >&2; exit 2"]);
         assert_eq!(wait(&Job::spawn("ko".into(), ko, ctx.clone(), None)), JobState::Failed("Expected a 32-digit MD5".into()));
+
+        // Sequences stop at the first failure.
+        let mut first = Command::new("sh");
+        first.args(["-c", "echo un"]);
+        let mut second = Command::new("sh");
+        second.args(["-c", "echo deux >&2; exit 3"]);
+        let mut third = Command::new("sh");
+        third.args(["-c", "echo trois"]);
+        let seq = Job::spawn_seq("seq".into(), vec![first, second, third], ctx.clone(), None);
+        assert_eq!(wait(&seq), JobState::Failed("deux".into()));
+        let log = seq.log.lock().unwrap().join("|");
+        assert!(log.contains("un") && !log.contains("trois"), "{log}");
 
         // The grandchild (sleep) must go away with its parent.
         let mut long = Command::new("sh");
