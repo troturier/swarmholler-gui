@@ -3,6 +3,7 @@ name = "swarmholler-gui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
 description = "Native desktop UI (French) for the Swarmholler offline book and paper search"
 repository = "https://github.com/troturier/swarmholler-gui"
 

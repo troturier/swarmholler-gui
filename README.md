@@ -374,3 +374,7 @@ is illegal in many countries. BitTorrent transfers expose your IP address.
 Only download files you are allowed to obtain. Public-domain works from
 Project Gutenberg and open-access papers are the safe path, and the app
 offers direct downloads for both.
+
+## License
+
+[MIT](LICENSE). This license covers this app only, not Swarmholler or the catalogs it indexes.
