@@ -6,6 +6,7 @@ mod bridge;
 mod capture;
 mod catalog;
 mod lang;
+mod transfers;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

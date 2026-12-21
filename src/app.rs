@@ -1,6 +1,6 @@
 //! Graphical user interface. User-facing text is in French.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::bridge::{self, DownloadedFile, Job, JobState, Pending};
 use crate::catalog::{self, Canceller, Count, Facets, Hit, Outcome, Query, Sort, Source};
 use crate::lang;
+use crate::transfers::{self, Status, Transfer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Theme {
@@ -24,14 +25,24 @@ enum Theme {
 #[serde(default)]
 struct Settings {
     root: PathBuf,
+    /// `None`: the CLI default, `downloads/` in the Swarmholler folder.
+    download_dir: Option<PathBuf>,
     page_size: usize,
     torrent_timeout: u32,
+    max_transfers: usize,
     theme: Theme,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { root: bridge::detect_root(), page_size: 50, torrent_timeout: 600, theme: Theme::System }
+        Self {
+            root: bridge::detect_root(),
+            download_dir: None,
+            page_size: 50,
+            torrent_timeout: 600,
+            max_transfers: 2,
+            theme: Theme::System,
+        }
     }
 }
 
@@ -67,6 +78,8 @@ struct Persisted {
     history: Vec<Query>,
     scry: ScryForm,
     doi: String,
+    transfers: Vec<Transfer>,
+    next_transfer: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,15 +88,17 @@ enum Tab {
     Doi,
     Scry,
     Downloads,
+    Transfers,
     Indexes,
     Settings,
 }
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 7] = [
     (Tab::Search, "🔎 Recherche"),
     (Tab::Doi, "📄 Article par DOI"),
     (Tab::Scry, "🌐 Recherche en ligne"),
     (Tab::Downloads, "📥 Téléchargements"),
+    (Tab::Transfers, "🧲 Transferts BitTorrent"),
     (Tab::Indexes, "🗄 Index locaux"),
     (Tab::Settings, "⚙ Paramètres"),
 ];
@@ -139,6 +154,10 @@ pub struct App {
 
     // Background tasks
     jobs: Vec<(Job, Option<PathBuf>)>,
+    transfer_jobs: HashMap<u64, Job>,
+    folder_pick: Option<Pending<Result<Option<PathBuf>, String>>>,
+    download_dir_input: String,
+    download_dir_error: Option<String>,
     jobs_finished: usize,
     confirm_torrent: Option<BitTorrentRequest>,
 
@@ -166,6 +185,12 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        let mut p = p;
+        // Transfers do not survive a restart: they need the user's go-ahead again.
+        for t in p.transfers.iter_mut().filter(|t| t.status.is_active()) {
+            t.status = Status::Interrupted;
+            t.message = "Application fermée pendant le transfert".into();
+        }
         let mut app = Self {
             root_input: p.settings.root.display().to_string(),
             p,
@@ -184,6 +209,10 @@ impl App {
             lang_filter: String::new(),
             format_filter: String::new(),
             jobs: Vec::new(),
+            transfer_jobs: HashMap::new(),
+            folder_pick: None,
+            download_dir_input: String::new(),
+            download_dir_error: None,
             jobs_finished: 0,
             confirm_torrent: None,
             scry_pending: None,
@@ -198,6 +227,7 @@ impl App {
             #[cfg(debug_assertions)]
             capture: crate::capture::Capture::from_env(),
         };
+        app.download_dir_input = app.downloads_dir().display().to_string();
         app.apply_theme(&cc.egui_ctx);
         app.load_facets(&cc.egui_ctx);
         app
@@ -205,6 +235,14 @@ impl App {
 
     fn root(&self) -> PathBuf {
         self.p.settings.root.clone()
+    }
+
+    fn downloads_dir(&self) -> PathBuf {
+        self.p.settings.download_dir.clone().unwrap_or_else(|| bridge::default_downloads_dir(&self.root()))
+    }
+
+    fn refresh_downloads(&mut self) {
+        self.downloads = bridge::list_downloads(&self.downloads_dir());
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -315,7 +353,7 @@ impl App {
     }
 
     fn curl_job(&mut self, ctx: &egui::Context, title: String, url: String, name: String) {
-        let dir = bridge::downloads_dir(&self.root());
+        let dir = self.downloads_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.notify(format!("Impossible de créer {} : {e}", dir.display()));
             return;
@@ -340,11 +378,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.heading(RichText::new("Swarmholler").strong());
             ui.add_space(12.0);
+            let active = self.p.transfers.iter().filter(|t| t.status.is_active()).count();
             for (tab, label) in TABS {
+                let label = if tab == Tab::Transfers && active > 0 { format!("{label} ({active})") } else { label.to_string() };
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
                     match tab {
-                        Tab::Downloads => self.downloads = bridge::list_downloads(&self.root()),
+                        Tab::Downloads => self.refresh_downloads(),
                         Tab::Indexes if self.inventory.is_none() && self.inventory_pending.is_none() => {
                             let root = self.root();
                             self.inventory_pending = Some(Pending::spawn(ui.ctx(), move || bridge::inventory(&root)));
@@ -818,17 +858,7 @@ impl App {
             });
         });
         if start {
-            if let Some(md5) = &hit.md5 {
-                let args = vec![
-                    "--get".into(),
-                    md5.clone(),
-                    "--source-id".into(),
-                    hit.source_id.clone(),
-                    "--timeout".into(),
-                    self.p.settings.torrent_timeout.to_string(),
-                ];
-                self.cli_job(ctx, format!("BitTorrent : {}", truncate(&hit.title, 50)), args);
-            }
+            self.enqueue_transfer(&hit);
         }
         if close || start {
             self.confirm_torrent = None;
@@ -920,7 +950,8 @@ impl App {
             let doi = self.p.doi.trim().trim_start_matches("https://doi.org/").trim_start_matches("doi:").to_string();
             let valid = doi.starts_with("10.") && doi.contains('/');
             if (ui.add_enabled(valid, egui::Button::new("Télécharger le PDF")).clicked() || (enter && valid)) && valid {
-                self.cli_job(&ctx, format!("DOI {doi}"), vec!["--doi".into(), doi]);
+                let dir = self.downloads_dir().display().to_string();
+                self.cli_job(&ctx, format!("DOI {doi}"), vec!["--doi".into(), doi, "--output-dir".into(), dir]);
             }
         });
         ui.add_space(16.0);
@@ -1110,18 +1141,18 @@ impl App {
     }
 
     fn downloads_ui(&mut self, ui: &mut egui::Ui) {
-        let dir = bridge::downloads_dir(&self.root());
+        let dir = self.downloads_dir();
         ui.horizontal(|ui| {
             ui.heading("Fichiers téléchargés");
             if ui.button("Actualiser").clicked() {
-                self.downloads = bridge::list_downloads(&self.root());
+                self.refresh_downloads();
             }
             if ui.button("Ouvrir le dossier").clicked() {
                 let _ = std::fs::create_dir_all(&dir);
                 bridge::open_external(&dir.display().to_string());
             }
         });
-        ui.weak(dir.display().to_string());
+        self.download_dir_controls(ui);
         ui.separator();
         if self.downloads.is_empty() {
             ui.label("Aucun fichier pour l'instant.");
@@ -1307,6 +1338,12 @@ impl App {
             ui.label("Résultats par page");
             ui.add(egui::Slider::new(&mut self.p.settings.page_size, 20..=200).step_by(10.0));
             ui.end_row();
+            ui.label("Dossier de téléchargement");
+            ui.vertical(|ui| self.download_dir_controls(ui));
+            ui.end_row();
+            ui.label("Transferts BitTorrent simultanés");
+            ui.add(egui::Slider::new(&mut self.p.settings.max_transfers, 1..=4));
+            ui.end_row();
             ui.label("Délai BitTorrent (secondes)");
             ui.add(egui::DragValue::new(&mut self.p.settings.torrent_timeout).range(30..=7200));
             ui.end_row();
@@ -1327,6 +1364,316 @@ impl App {
     }
 }
 
+impl App {
+    // -----------------------------------------------------------------------
+    // Download folder
+
+    fn set_download_dir(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match transfers::check_writable(&path) {
+            Ok(()) => {
+                let default = bridge::default_downloads_dir(&self.root());
+                self.p.settings.download_dir = (path != default).then_some(path.clone());
+                self.download_dir_input = path.display().to_string();
+                self.download_dir_error = None;
+                self.refresh_downloads();
+                self.notify(format!("Les téléchargements iront dans {}", path.display()));
+                ctx.request_repaint();
+            }
+            Err(e) => self.download_dir_error = Some(e),
+        }
+    }
+
+    fn download_dir_controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some(result) = self.folder_pick.as_ref().and_then(Pending::poll) {
+            self.folder_pick = None;
+            match result {
+                Ok(Some(path)) => self.set_download_dir(&ctx, path),
+                Ok(None) => {}
+                Err(e) => self.download_dir_error = Some(e),
+            }
+        }
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.download_dir_input).desired_width(360.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Appliquer").clicked() || enter {
+                let path = PathBuf::from(self.download_dir_input.trim());
+                if path.is_absolute() {
+                    self.set_download_dir(&ctx, path);
+                } else {
+                    self.download_dir_error = Some("Indiquez un chemin absolu, par exemple /home/moi/Livres.".into());
+                }
+            }
+            let picking = self.folder_pick.is_some();
+            if ui.add_enabled(!picking, egui::Button::new("Parcourir…")).clicked() {
+                let start = self.downloads_dir();
+                self.folder_pick = Some(Pending::spawn(&ctx, move || transfers::pick_folder(&start)));
+            }
+            if picking {
+                ui.spinner();
+            }
+            if self.p.settings.download_dir.is_some() && ui.button("Par défaut").on_hover_text("Dossier downloads de Swarmholler").clicked() {
+                let default = bridge::default_downloads_dir(&self.root());
+                self.set_download_dir(&ctx, default);
+            }
+        });
+        if let Some(e) = &self.download_dir_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        } else {
+            ui.weak("Utilisé par BitTorrent, les articles par DOI et les téléchargements Gutenberg et arXiv.");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // BitTorrent transfers
+
+    fn enqueue_transfer(&mut self, hit: &Hit) {
+        let Some(md5) = hit.md5.clone() else { return };
+        if self.p.transfers.iter().any(|t| t.md5 == md5 && t.status.is_active()) {
+            self.notify("Ce fichier est déjà dans la file des transferts.");
+            return;
+        }
+        self.p.next_transfer += 1;
+        self.p.transfers.push(Transfer {
+            id: self.p.next_transfer,
+            title: hit.title.clone(),
+            author: hit.author.clone(),
+            md5,
+            source_id: hit.source_id.clone(),
+            format: hit.format.clone(),
+            torrent: hit.torrent.clone(),
+            output_dir: self.downloads_dir(),
+            status: Status::Queued,
+            added: transfers::now(),
+            finished: None,
+            saved: None,
+            message: String::new(),
+        });
+        self.notify("Ajouté aux transferts BitTorrent : voir l'onglet « Transferts ».");
+    }
+
+    fn retry_transfer(&mut self, id: u64) {
+        let dir = self.downloads_dir();
+        if let Some(t) = self.p.transfers.iter_mut().find(|t| t.id == id) {
+            t.status = Status::Queued;
+            t.message.clear();
+            t.finished = None;
+            t.output_dir = dir;
+        }
+    }
+
+    /// Follows running jobs and starts queued transfers when a slot frees up.
+    fn poll_transfers(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        for t in self.p.transfers.iter_mut().filter(|t| t.status == Status::Running) {
+            let Some(job) = self.transfer_jobs.get(&t.id) else {
+                t.status = Status::Interrupted;
+                continue;
+            };
+            let (status, message) = match job.state() {
+                JobState::Running => continue,
+                JobState::Done(msg) => (Status::Done, msg),
+                JobState::Failed(e) => (Status::Failed, e),
+                JobState::Cancelled => (Status::Cancelled, String::new()),
+            };
+            t.saved = (status == Status::Done)
+                .then(|| saved_path(&message))
+                .flatten();
+            t.status = status;
+            t.message = message;
+            t.finished = Some(transfers::now());
+            self.transfer_jobs.remove(&t.id);
+            changed = true;
+        }
+        let running = self.p.transfers.iter().filter(|t| t.status == Status::Running).count();
+        let slots = self.p.settings.max_transfers.saturating_sub(running);
+        let root = self.root();
+        let timeout = self.p.settings.torrent_timeout;
+        for t in self.p.transfers.iter_mut().filter(|t| t.status == Status::Queued).take(slots) {
+            if let Err(e) = transfers::check_writable(&t.output_dir) {
+                t.status = Status::Failed;
+                t.message = e;
+                continue;
+            }
+            let cmd = bridge::cli(&root, &t.args(timeout));
+            self.transfer_jobs.insert(t.id, Job::spawn(t.title.clone(), cmd, ctx.clone(), None));
+            t.status = Status::Running;
+            changed = true;
+        }
+        if changed {
+            self.refresh_downloads();
+        }
+        if !self.transfer_jobs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn transfers_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.p.transfers.iter().filter(|t| t.status.is_active()).count();
+        ui.horizontal(|ui| {
+            ui.heading("Transferts BitTorrent");
+            ui.weak(format!(
+                "{active} actif(s) · {} au maximum en même temps · délai {} s",
+                self.p.settings.max_transfers, self.p.settings.torrent_timeout
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Retirer les terminés").clicked() {
+                    self.p.transfers.retain(|t| t.status.is_active() || t.status == Status::Failed);
+                }
+                if active > 0 && ui.button("Tout annuler").clicked() {
+                    for t in self.p.transfers.iter_mut().filter(|t| t.status.is_active()) {
+                        if let Some(job) = self.transfer_jobs.get(&t.id) {
+                            job.cancel();
+                        } else {
+                            t.status = Status::Cancelled;
+                        }
+                    }
+                }
+            });
+        });
+        ui.weak(
+            "Chaque transfert expose votre adresse IP aux autres pairs. aria2 ne télécharge que les morceaux \
+             du fichier demandé, puis le MD5 est vérifié. La progression est actualisée toutes les 15 s.",
+        );
+        ui.separator();
+        if self.p.transfers.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label("Aucun transfert.");
+                ui.weak("Cochez « Téléchargeables uniquement » dans la recherche, puis « Télécharger via BitTorrent… » sur une fiche.");
+            });
+            return;
+        }
+
+        let mut cancel = None;
+        let mut retry = None;
+        let mut remove = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for t in self.p.transfers.iter().rev() {
+                let job = self.transfer_jobs.get(&t.id);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let color = match t.status {
+                            Status::Done => Color32::from_rgb(60, 170, 90),
+                            Status::Failed | Status::Interrupted => ui.visuals().error_fg_color,
+                            Status::Running => ui.visuals().hyperlink_color,
+                            _ => ui.visuals().weak_text_color(),
+                        };
+                        if t.status == Status::Running {
+                            ui.spinner();
+                        }
+                        ui.colored_label(color, RichText::new(t.status.label()).strong());
+                        ui.label(RichText::new(truncate(&t.title, 80)).strong());
+                        if !t.author.is_empty() {
+                            ui.weak(truncate(&t.author, 40));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !t.status.is_active() && ui.small_button("Retirer").clicked() {
+                                remove = Some(t.id);
+                            }
+                            if t.status.is_active() && ui.small_button("Annuler").clicked() {
+                                cancel = Some(t.id);
+                            }
+                            if matches!(t.status, Status::Failed | Status::Cancelled | Status::Interrupted)
+                                && ui.small_button("Relancer").clicked()
+                            {
+                                retry = Some(t.id);
+                            }
+                            if let Some(path) = t.saved.as_ref().filter(|p| p.is_file()) {
+                                if ui.small_button("Afficher le dossier").clicked() {
+                                    bridge::open_external(&path.parent().unwrap_or(path).display().to_string());
+                                }
+                                if ui.small_button("Ouvrir").clicked() {
+                                    bridge::open_external(&path.display().to_string());
+                                }
+                            }
+                        });
+                    });
+                    let mut details = vec![t.format.to_uppercase(), format!("MD5 {}", t.md5)];
+                    if let Some(name) = &t.torrent {
+                        details.push(name.clone());
+                    }
+                    ui.weak(details.join(" · "));
+
+                    match t.status {
+                        Status::Running => {
+                            let log = job.map(|j| j.log.lock().unwrap().clone()).unwrap_or_default();
+                            match transfers::latest_progress(&log) {
+                                Some(p) => {
+                                    let fraction = p.percent.map(|v| v as f32 / 100.0).unwrap_or(0.0);
+                                    let mut text = match p.percent {
+                                        Some(v) => format!("{v} % · {} sur {}", p.done, p.total),
+                                        None => "Recherche de pairs…".to_string(),
+                                    };
+                                    if let Some(speed) = &p.speed {
+                                        text.push_str(&format!(" · {speed}/s"));
+                                    }
+                                    if let Some(sd) = p.seeders {
+                                        text.push_str(&format!(" · {sd} source(s)"));
+                                    }
+                                    if let Some(cn) = p.connections {
+                                        text.push_str(&format!(" · {cn} connexion(s)"));
+                                    }
+                                    if let Some(eta) = &p.eta {
+                                        text.push_str(&format!(" · reste {}", transfers::french_eta(eta)));
+                                    }
+                                    ui.add(egui::ProgressBar::new(fraction).text(text));
+                                }
+                                None => {
+                                    ui.add(egui::ProgressBar::new(0.0).animate(true).text("Préparation : manifeste du torrent, sélection du fichier…"));
+                                }
+                            }
+                            if let Some(job) = job {
+                                ui.weak(format!("Démarré il y a {} s", job.started.elapsed().as_secs()));
+                            }
+                        }
+                        Status::Queued => {
+                            ui.weak("En attente d'une place libre.");
+                        }
+                        Status::Done => {
+                            ui.label(t.saved.as_ref().map(|p| format!("Vérifié et enregistré : {}", p.display())).unwrap_or_else(|| t.message.clone()));
+                        }
+                        _ => {
+                            if !t.message.is_empty() {
+                                ui.colored_label(ui.visuals().warn_fg_color, transfer_hint(&t.message));
+                            }
+                        }
+                    }
+                    if let Some(job) = job {
+                        let log = job.log.lock().unwrap();
+                        if !log.is_empty() {
+                            egui::CollapsingHeader::new("Journal").id_salt(("journal-transfert", t.id)).show(ui, |ui| {
+                                for line in log.iter().rev().take(200).rev() {
+                                    ui.monospace(transfers::strip_ansi(line));
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(id) = cancel {
+            match self.transfer_jobs.get(&id) {
+                Some(job) => job.cancel(),
+                None => {
+                    if let Some(t) = self.p.transfers.iter_mut().find(|t| t.id == id) {
+                        t.status = Status::Cancelled;
+                    }
+                }
+            }
+        }
+        if let Some(id) = retry {
+            self.retry_transfer(id);
+        }
+        if let Some(id) = remove {
+            self.p.transfers.retain(|t| t.id != id);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1342,8 +1689,9 @@ impl eframe::App for App {
         let finished = self.jobs.iter().filter(|(j, _)| matches!(j.state(), JobState::Done(_))).count();
         if finished != self.jobs_finished {
             self.jobs_finished = finished;
-            self.downloads = bridge::list_downloads(&self.root());
+            self.refresh_downloads();
         }
+        self.poll_transfers(&ctx);
 
         if !self.jobs.is_empty() {
             egui::Panel::bottom("taches").resizable(true).default_size(120.0).show(ui, |ui| {
@@ -1385,6 +1733,9 @@ impl eframe::App for App {
             Tab::Downloads => {
                 egui::CentralPanel::default().show(ui, |ui| self.downloads_ui(ui));
             }
+            Tab::Transfers => {
+                egui::CentralPanel::default().show(ui, |ui| self.transfers_ui(ui));
+            }
             Tab::Indexes => {
                 egui::CentralPanel::default().show(ui, |ui| self.indexes_ui(ui));
             }
@@ -1401,10 +1752,63 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.p);
     }
+
+    /// Jobs run in their own process group, so they would outlive the window.
+    fn on_exit(&mut self) {
+        for job in self.transfer_jobs.values() {
+            job.cancel();
+        }
+        for (job, _) in &self.jobs {
+            job.cancel();
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
 impl App {
+    /// Sample transfers in every state, for screenshots only.
+    fn demo_transfers(&mut self, ctx: &egui::Context) {
+        let dir = self.downloads_dir();
+        let base = Transfer {
+            id: 0,
+            title: String::new(),
+            author: "Philip K. Dick".into(),
+            md5: "75932b05f511f0d326d7886342a48d35".into(),
+            source_id: "50621".into(),
+            format: "epub".into(),
+            torrent: Some("pilimi-zlib-0-119999.torrent".into()),
+            output_dir: dir.clone(),
+            status: Status::Done,
+            added: transfers::now(),
+            finished: None,
+            saved: None,
+            message: String::new(),
+        };
+        let samples = [
+            ("Ubik", Status::Running, ""),
+            ("Le Maître du Haut Château", Status::Queued, ""),
+            ("Substance Mort", Status::Failed, "Transfer timed out"),
+            ("Blade Runner", Status::Done, ""),
+        ];
+        for (i, (title, status, msg)) in samples.into_iter().enumerate() {
+            let id = 1000 + i as u64;
+            let mut t = Transfer { id, title: title.into(), status, message: msg.into(), ..base.clone() };
+            if status == Status::Running {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", "echo '[#2089b0 9.6MiB/23MiB(41%) CN:12 SD:5 DL:1.1MiB ETA:12s]'; sleep 30"]);
+                self.transfer_jobs.insert(id, Job::spawn(t.title.clone(), cmd, ctx.clone(), None));
+            }
+            if status == Status::Done {
+                t.saved = Some(dir.join("75932b05f511f0d326d7886342a48d35.epub"));
+            }
+            if status == Status::Queued {
+                // Keep it queued for the picture: no free slot.
+                self.p.settings.max_transfers = 1;
+            }
+            self.p.transfers.push(t);
+        }
+    }
+
     /// Applies the capture script, then screenshots the window.
     fn drive_capture(&mut self, ctx: &egui::Context) {
         let Some(mut cap) = self.capture.take() else { return };
@@ -1421,7 +1825,12 @@ impl App {
                     "format" => { self.p.query.formats.insert(v); search = true; }
                     "year_min" => self.p.query.year_min = v.parse().ok(),
                     "sort_year" => self.p.query.sort = Sort::YearDesc,
-                    "doi" => self.cli_job(ctx, format!("DOI {v}"), vec!["--doi".into(), v]),
+                    "doi" => {
+                        let dir = self.downloads_dir().display().to_string();
+                        self.cli_job(ctx, format!("DOI {v}"), vec!["--doi".into(), v, "--output-dir".into(), dir]);
+                    }
+                    "demo_transfers" => self.demo_transfers(ctx),
+                    "download_dir" => self.set_download_dir(ctx, PathBuf::from(v)),
                     "reset" => self.p.query = Query::default(),
                     "downloadable" => self.p.query.downloadable_only = true,
                     "gutenberg_only" => self.p.query.sources = [Source::Gutenberg].into_iter().collect(),
@@ -1430,7 +1839,8 @@ impl App {
                         self.tab = match v.as_str() {
                             "doi" => Tab::Doi,
                             "scry" => Tab::Scry,
-                            "downloads" => { self.downloads = bridge::list_downloads(&self.root()); Tab::Downloads }
+                            "downloads" => { self.refresh_downloads(); Tab::Downloads }
+                            "transfers" => Tab::Transfers,
                             "indexes" => Tab::Indexes,
                             "settings" => Tab::Settings,
                             _ => Tab::Search,
@@ -1523,6 +1933,24 @@ fn facet_list(
         }
     });
     changed
+}
+
+/// Plain-French explanation for the CLI's usual BitTorrent errors.
+fn transfer_hint(message: &str) -> String {
+    let hint = if message.contains("No unique release mapped") {
+        "Aucun torrent connu pour ce fichier : construisez releases.db (onglet « Index locaux »)."
+    } else if message.contains("Already exists") {
+        "Ce fichier est déjà présent dans le dossier de téléchargement."
+    } else if message.contains("timed out") || message.contains("Timeout") || message.contains("délai") {
+        "Délai dépassé : aucun pair n'a fourni le fichier à temps. Réessayez plus tard ou augmentez le délai."
+    } else if message.contains("Insufficient space") {
+        "Espace disque insuffisant (taille du fichier + 512 Mio de marge)."
+    } else if message.contains("MD5") || message.contains("hash") {
+        "Le fichier reçu ne correspond pas au MD5 du catalogue : il a été écarté."
+    } else {
+        return message.to_string();
+    };
+    format!("{hint}\n{message}")
 }
 
 fn availability_label(hit: &Hit) -> String {

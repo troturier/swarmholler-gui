@@ -219,12 +219,13 @@ pub struct DownloadedFile {
     pub modified: SystemTime,
 }
 
-pub fn downloads_dir(root: &Path) -> PathBuf {
+/// Default download folder, the one the CLI uses without `--output-dir`.
+pub fn default_downloads_dir(root: &Path) -> PathBuf {
     root.join("downloads")
 }
 
-pub fn list_downloads(root: &Path) -> Vec<DownloadedFile> {
-    let mut files: Vec<DownloadedFile> = std::fs::read_dir(downloads_dir(root))
+pub fn list_downloads(dir: &Path) -> Vec<DownloadedFile> {
+    let mut files: Vec<DownloadedFile> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()

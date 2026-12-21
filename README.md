@@ -67,16 +67,21 @@ command line, so its verification logic is reused rather than rewritten.
 - *Article par DOI*: open-access PDF through OpenAlex.
 - *Recherche en ligne*: Scry search of the February 2026 Anna's Archive
   snapshot, with collection and document-type filters (API key required).
-- *Téléchargements*: downloaded files, open them or their folder.
+- *Téléchargements*: downloaded files, open them or their folder, change the
+  download folder.
+- *Transferts BitTorrent*: the BitTorrent queue. See
+  [BitTorrent transfers](#bittorrent-transfers).
 - *Index locaux*: which indexes are installed, how big they are, how to build
   the missing ones, whether `curl`, `aria2c` and a Scry key are available,
   and Swarmholler's `inventory.py` report.
-- *Paramètres*: Swarmholler folder, results per page, BitTorrent timeout,
-  light/dark/system theme.
+- *Paramètres*: Swarmholler folder, **download folder** (typed or picked with
+  the desktop's folder dialog), results per page, number of simultaneous
+  BitTorrent transfers, BitTorrent timeout, light/dark/system theme.
 
-Long tasks show in a panel at the bottom of the window, with a live log and a
-cancel button. Cancelling stops the whole process group, including the
-`aria2c` or `curl` process started by the command.
+Other long tasks (DOI, Gutenberg, arXiv, torrent lookup) show in a panel at the
+bottom of the window, with a live log and a cancel button. Cancelling stops the
+whole process group, including the `aria2c` or `curl` process started by the
+command. Closing the window stops every running task the same way.
 
 ![Project Gutenberg record with direct downloads](docs/gutenberg.png)
 
@@ -291,6 +296,31 @@ Accents are ignored (`miserables` finds `Misérables`). A word that appears in
 millions of records with relevance sorting can take a few seconds. Add a
 filter if a search times out.
 
+### BitTorrent transfers
+
+![BitTorrent transfer queue](docs/transfers.png)
+
+"Télécharger via BitTorrent…" adds the file to a queue in the **Transferts
+BitTorrent** tab, after a confirmation dialog. The tab title shows how many
+transfers are active.
+
+- Up to *n* transfers run at once (1 to 4, set in **Paramètres**, default 2).
+  The others wait for a free slot.
+- Each running transfer shows a progress bar with the downloaded size, speed,
+  seeders, connections and time left, read from aria2c's output.
+  Swarmholler's CLI asks aria2c for a summary every 15 seconds, so the bar
+  moves in 15-second steps.
+- Before aria2c starts, the bar reads "Préparation": the CLI fetches the
+  torrent manifest and locates the file inside it.
+- Actions: cancel one transfer or all of them, retry a failed, cancelled or
+  interrupted one, open the file or its folder, remove finished entries.
+- Common errors get a plain explanation: no known torrent, file already
+  present, timeout, not enough disk space, MD5 mismatch.
+- The list is kept across restarts. Transfers that were queued or running
+  when the app closed come back as "Interrompu" and wait for you to click
+  "Relancer". Nothing restarts on its own.
+- Each transfer saves into the download folder chosen when it was queued.
+
 ## Downloads and privacy
 
 | Action | What leaves your machine |
@@ -303,18 +333,21 @@ filter if a search times out.
 | BitTorrent download | **Your IP address and the torrent infohash are visible to every peer. aria2 may upload pieces while downloading.** It stops seeding when done |
 | `aa_sync.py`, `zlib3.py map` | Same as BitTorrent download |
 
-Files land in `downloads/` inside the Swarmholler folder. A BitTorrent
-download keeps the file only if its MD5 matches the catalog. That proves you
+Files land in the download folder: `downloads/` inside the Swarmholler folder
+unless you pick another one in **Paramètres** or **Téléchargements**. The app
+passes it to the CLI with `--output-dir` and uses it for its own HTTPS
+downloads. A BitTorrent download keeps the file only if its MD5 matches the
+catalog. That proves you
 got the expected bytes, not that the file is safe or correctly attributed.
 
 ## Configuration and files
 
 | Path | Content |
 |---|---|
-| `~/.local/share/swarmholler-gui/app.ron` | Settings, last search, search history |
+| `~/.local/share/swarmholler-gui/app.ron` | Settings (including the download folder), last search, search history, BitTorrent transfer list |
 | `~/.cache/swarmholler-gui/` | Facet cache, keyed on each index's size and date. Safe to delete |
 | `SWARMHOLLER_ROOT` | Environment variable that overrides the Swarmholler folder |
-| `<swarmholler>/downloads/` | Downloaded files |
+| `<swarmholler>/downloads/` | Default download folder |
 
 The **Recalculer les filtres** button in **Index locaux** clears the facet
 cache after you rebuild an index.
@@ -327,7 +360,8 @@ cache after you rebuild an index.
 | "Ce dossier ne contient pas le programme swarmholler" | The folder must contain the `swarmholler` script and `federation.py` |
 | BitTorrent button greyed out | Install aria2: `sudo apt install aria2` |
 | BitTorrent download fails with "No unique release mapped", or "Téléchargeables uniquement" only keeps Gutenberg | Build `releases.db` (see [Torrent mapping](#torrent-mapping-needed-for-bittorrent-downloads)) |
-| BitTorrent download starts but never finishes | No peer is seeding that torrent right now. A catalog entry can outlive every seed |
+| BitTorrent download starts but never finishes | No peer is seeding that torrent right now. A catalog entry can outlive every seed. Raise the timeout in **Paramètres** or retry later |
+| "Parcourir…" reports that no folder picker is installed | Install `kdialog` (KDE) or `zenity` (GNOME), or type the path and click "Appliquer" |
 | "Recherche trop longue" | The query matched too much to sort within 8 seconds. Add words or filters |
 | Scry tab says the key is missing | Set `SCRY_API_KEY` or create `~/.scry-key`, then restart |
 | `python3 -m venv` fails | See [Install Swarmholler](#1-install-swarmholler) (uv fallback) |
@@ -342,6 +376,7 @@ src/
 ├── catalog.rs   per-index schemas, query builder, facets
 ├── lang.rs      language normalisation and French labels
 ├── bridge.rs    Python CLI, curl, background jobs
+├── transfers.rs BitTorrent queue records, aria2c progress parsing, folder picker
 └── capture.rs   scripted screenshots (debug builds only)
 ```
 
@@ -364,8 +399,9 @@ SWARMHOLLER_GUI_SCRIPT='reset=1;author=le guin;lang=french;format=epub;sort_year
 ```
 
 Script keys: `reset`, `text`, `title`, `author`, `lang`, `format`, `year_min`,
-`sort_year`, `downloadable`, `gutenberg_only`, `doi`, `torrent`, and
-`tab=doi|scry|downloads|indexes|settings`. The output is a PPM image.
+`sort_year`, `downloadable`, `gutenberg_only`, `doi`, `torrent`,
+`download_dir`, `demo_transfers` (sample transfers in every state, no network),
+and `tab=doi|scry|downloads|transfers|indexes|settings`. The output is a PPM image.
 
 ## Limitations
 
