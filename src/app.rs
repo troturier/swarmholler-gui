@@ -770,7 +770,7 @@ impl App {
                         if self.capture.as_ref().and_then(|c| c.hover_row) == Some(i) {
                             response.show_tooltip_ui(|ui| cover_large(ui, uri, *origin));
                         }
-                        response.on_hover_ui_at_pointer(|ui| cover_large(ui, uri, *origin));
+                        hover_preview(&response, uri, *origin);
                     }
                 });
             });
@@ -2234,6 +2234,24 @@ fn cover_large(ui: &mut egui::Ui, uri: &str, origin: covers::Origin) {
     });
 }
 
+/// Full-size cover next to the pointer while it is over `response`.
+/// A plain popup rather than a tooltip: tooltips wait for the pointer to rest
+/// for half a second, this one shows at once and moves with the pointer.
+fn hover_preview(response: &egui::Response, uri: &str, origin: covers::Origin) -> Option<egui::Id> {
+    if !response.contains_pointer() {
+        return None;
+    }
+    let popup = egui::Popup::from_response(response)
+        .kind(egui::PopupKind::Tooltip)
+        .at_pointer()
+        .gap(12.0)
+        .interactable(false)
+        .open(true);
+    let id = popup.get_id();
+    popup.show(|ui| cover_large(ui, uri, origin));
+    Some(id)
+}
+
 /// Small cover, or a neutral placeholder of the same size.
 fn cover_thumb(ui: &mut egui::Ui, state: Option<&covers::State>, size: egui::Vec2) {
     match state {
@@ -2342,6 +2360,40 @@ fn fmt_age(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drives egui headless with real pointer events.
+    #[test]
+    fn hover_preview_is_immediate_and_follows_the_pointer() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut frame = |pointer: Option<egui::Pos2>| {
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.events.push(match pointer {
+                Some(p) => egui::Event::PointerMoved(p),
+                None => egui::Event::PointerGone,
+            });
+            let mut shown = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let row = ui.allocate_response(egui::vec2(600.0, 56.0), Sense::click());
+                shown = hover_preview(&row, "file:///nonexistent.jpg", covers::Origin::OpenLibrary);
+            });
+            out.textures_delta.clear();
+            (shown.is_some(), shown.and_then(|id| ctx.memory(|m| m.area_rect(id))))
+        };
+
+        // The row exists before the pointer reaches it, as in the app.
+        assert!(!frame(None).0);
+        // First frame with the pointer on the row, which never rested: a
+        // tooltip would still be waiting for its delay.
+        assert!(frame(Some(egui::pos2(100.0, 20.0))).0, "shown on the first hovered frame");
+        let first = frame(Some(egui::pos2(100.0, 20.0))).1.expect("placed");
+        let moved = frame(Some(egui::pos2(300.0, 30.0))).1.expect("placed");
+        assert!((moved.left() - first.left() - 200.0).abs() < 1.0, "{first:?} → {moved:?}");
+        // egui places it 12 px below the pointer, so the cursor never covers it.
+        assert!(first.top() >= 20.0 + 12.0 - 0.5 && (first.left() - 100.0).abs() < 1.0, "{first:?}");
+        assert!(!frame(Some(egui::pos2(100.0, 300.0))).0, "pointer off the row");
+        assert!(!frame(None).0, "pointer left the window");
+    }
 
     #[test]
     fn formatting() {

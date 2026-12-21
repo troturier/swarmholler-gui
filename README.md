@@ -325,9 +325,8 @@ hosts (`covers.zlibcdn2.com`, `static.3lib.net`, an old LibGen IP) were
 blocked or unreachable when this was written, and some countries block them
 by court order. The app does not use them.
 
-Hovering a row shows its cover at full size next to the pointer. The first
-preview appears once the pointer rests for half a second (egui's tooltip
-delay); after that it follows the pointer and switches rows immediately.
+Hovering a row shows its cover at full size just below the pointer, at once,
+and the preview follows the pointer as it moves.
 
 Only rows on screen trigger a lookup, two at a time. Each lookup sends the
 title and author to openlibrary.org, or the book number to gutenberg.org. In
